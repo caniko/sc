@@ -2,7 +2,9 @@
 
 `sc-nixgen detect` scans `/sys/class/hwmon` for temperature sensors and controllable PWM channels.
 
-By default, sensor discovery focuses on CPU and GPU chips. Fan PWM channels are scanned from all discovered chips because motherboard embedded controllers commonly host PWM controls.
+By default, sensor discovery focuses on CPU and GPU chips. Detection scans
+every discovered chip for fan PWM channels, which often live on motherboard
+embedded controllers.
 
 Run detection:
 
@@ -10,10 +12,9 @@ Run detection:
 nix run .#sc-nixgen -- detect --output smartcool.nix
 ```
 
-Detection is an inventory operation. The generated module is deliberately
-disabled (`services.smartcool.enable = false`) until the hardware mapping and
-curves have been reviewed. It must not be activated merely because a PWM
-channel was found.
+Detection inventories hardware and generates a disabled module
+(`services.smartcool.enable = false`). Review the hardware mapping and curves
+before enabling it. Finding a PWM channel is not enough.
 
 Inspect one channel without writing sysfs:
 
@@ -21,7 +22,7 @@ Inspect one channel without writing sysfs:
 nix run .#sc-nixgen -- identify --fan fan1
 ```
 
-To perform the short, reversible test, opt in explicitly:
+Opt in to the short, reversible test:
 
 ```sh
 nix run .#sc-nixgen -- identify --fan fan1 --apply --duration 5
@@ -51,35 +52,36 @@ Edit the topology template to match the case layout, then run:
 nix run .#sc-nixgen -- benchmark --topology topology.pkl
 ```
 
-The benchmark command is also read-only unless `--apply` is supplied. Review
-the topology and confirm a recovery path first:
+The benchmark is read-only unless you pass `--apply`. Review the topology and
+confirm a recovery path first:
 
 ```sh
 nix run .#sc-nixgen -- benchmark --topology topology.pkl --apply
 ```
 
-Benchmark writes are guarded by the same transaction-safe restoration path and
-the generated Nix module is only produced after an applied benchmark has
-collected tuning data.
+Benchmark writes use the same transaction-safe restoration path. The benchmark
+can generate a Nix module only after an applied run collects tuning data.
 
-Each direct cooler is a sweep unit, and so is each case-fan `group`. Under
-CPU and then GPU stress, each unit runs at full speed or at its floor (30 PWM
-for coolers, 0 for case fans). With up to four units the benchmark runs every
-combination twice, once in Gray-code order and once reversed, which cancels
-linear heat soak. With more units it uses backward elimination instead: from
-all fans at full speed it tries dropping one unit at a time, largest first,
-measures each candidate twice around an all-max reference, and keeps the drop
-when the reduced set still passes. That is 2 + 3k runs rather than 2·2^k,
-and it can miss a cheaper set that is not reachable by dropping one unit at a
-time. Either way it records the cheapest
-fan set (fewest physical fans at full speed) that keeps every target sensor
-within noise, or at least 1 °C, of the all-max temperature. It also checks
-CPU package power (RAPL, needs root) or each GPU's board power stays within 3%, so
-throttling is not mistaken for headroom. If only some of the heat source's
-devices report power, or a meter misses readings, every fan is kept. `--generate-nix` then links each fan
-only to the loads that need it. A fan that no load needs gets a reserve
-curve, which holds its floor until the sensor passes its target temperature.
+Each direct cooler and each case-fan `group` is a sweep unit. Under CPU stress
+and then GPU stress, each unit runs at full speed or its floor (30 PWM for
+coolers, 0 for case fans). With up to four units, the benchmark tests every
+combination in Gray-code order and then in reverse, canceling linear heat soak.
+With more units, it starts all fans at full speed and uses backward elimination.
+It tries dropping one unit at a time, largest first, measures each candidate
+twice around an all-max reference, and keeps the drop if the reduced set passes. That
+takes 2 + 3k runs instead of 2·2^k but can miss cheaper sets that cannot be
+reached by dropping one unit at a time.
+
+Both methods record the cheapest set (fewest physical fans at full speed) that
+keeps every target sensor within noise, or at least 1 °C, of the all-max
+temperature. To distinguish throttling from headroom, the benchmark checks that
+CPU package power (RAPL, requires root) or each GPU's board power stays within
+3%. It keeps every fan if only some devices in the heat source report power or
+if a meter misses readings. `--generate-nix` links each fan only to loads that
+need it. Fans no load needs get a reserve curve that holds their floor until
+the sensor passes its target temperature.
 
 The detector classifies known CPU chips such as `k10temp`, `coretemp`, and `zenpower`; GPU chips such as `amdgpu`, `nvidia`, and `nouveau`; and common motherboard EC prefixes such as `nct6`, `it8`, `w83`, `f71`, and `asus`.
 
-When multiple hwmon chips share the same name, generated configuration can include `hwmon_instance` to select a specific sysfs instance.
+When hwmon chips share a name, the generated config can use `hwmon_instance`
+to select a specific sysfs instance.
