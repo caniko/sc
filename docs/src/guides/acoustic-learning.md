@@ -1,20 +1,20 @@
 # Acoustic learning on ASUS firmware-controlled laptops
 
-SmartCool can measure fan noise through an explicit raw internal microphone,
-run reversible joint CPU/GPU firmware fan sweeps, and select a repeatable noise
-increase with little additional cooling benefit. Audio samples stay in memory;
-only digital-level metrics and thermal/fan observations are retained.
+SmartCool uses an explicitly selected raw internal microphone to measure fan
+noise and reversible joint CPU/GPU firmware fan sweeps to find a repeatable
+noise increase with little extra cooling. Audio samples stay in memory;
+SmartCool retains only digital-level metrics and thermal/fan observations.
 
-These are relative **dBFS** measurements. They are not calibrated dB(A), and a
-microphone built into the laptop does not measure the listener's ear directly.
-Keep the laptop position, lid, room, microphone port and gain fixed. Speech,
-music, movement, clipping, silence, changing gain and capture loss invalidate
-learning. Steady external noise still requires a quiet test environment.
+These measurements are relative **dBFS**, not calibrated dB(A). The built-in
+microphone does not measure sound at the listener's ear. Keep the laptop
+position, lid, room, microphone port and gain fixed. Speech, music, movement,
+clipping, silence, gain changes and capture loss invalidate learning. Test in a
+quiet environment even if external noise is steady.
 
 ## Observe a spin-up cycle
 
-Run capture as the logged-in desktop user. The processed/default microphone or
-a playback monitor is rejected; the internal-microphone port must be active.
+Run capture as the logged-in desktop user with the internal-microphone port
+active. SmartCool rejects the processed/default microphone and playback monitors.
 
 ```sh
 sc acoustic capture --source alsa_input.pci-0000_65_00.6.analog-stereo --duration-seconds 30
@@ -22,17 +22,17 @@ sc asusd acoustics --microphone alsa_input.pci-0000_65_00.6.analog-stereo --dura
 ```
 
 The second command emits timestamped microphone metrics, actual RPM and
-temperatures, followed by peak noise, equivalent digital level, fan-start
-counts and peak RPM. An interrupted observation fails acceptance. A supplied
-`--maximum-noise-dbfs` is meaningful only with the same qualified capture setup.
+temperatures, then peak noise, equivalent digital level, fan-start counts and
+peak RPM. An interrupted observation fails acceptance. `--maximum-noise-dbfs`
+is meaningful only with the same qualified capture setup.
 
 ## Guarded learning
 
-Preview first; `--apply` runs the foreground workload and changes curves. Run
-the controller with hardware-control privileges and use `--capture-user` to
-keep audio access in the desktop user's session. Stop an active
-`smartcool-asusd-quiet.service` before benchmarking. On managed hosts, run
-mutating experiments inside the host's execution lease as well.
+Preview first: `--apply` runs the foreground workload and changes curves.
+Run the controller with hardware-control privileges and use `--capture-user`
+to access audio in the desktop user's session. Stop any active
+`smartcool-asusd-quiet.service` before benchmarking. On managed hosts, also
+run mutating experiments within the host's execution lease.
 
 ```sh
 sc asusd benchmark \
@@ -44,9 +44,9 @@ sc asusd benchmark \
   -- stress-ng --cpu 8 --verify --timeout 2h --metrics-brief
 ```
 
-Add `--apply` before `--` to execute. For GPU and combined loads, supply an
-actually working NVIDIA workload and `--require-gpu-load`. Every NVIDIA display
-device must be explicitly monitored, including during a CPU-only trial.
+Add `--apply` before `--` to execute. For GPU and combined loads, supply a
+working NVIDIA workload and `--require-gpu-load`. Every NVIDIA display device
+must be monitored explicitly, even in CPU-only trials.
 `--gpu-clock-mhz` takes exclusive ownership of the trial's NVIDIA clock request
 and resets it to driver defaults on exit; it cannot preserve an unrelated
 pre-existing lock. Do not share that control with another clock manager.
@@ -68,26 +68,27 @@ The benchmark:
 - preserves newer externally written curves/PPT rather than overwriting them;
 - atomically retains a metrics-only report, including failure/restoration status.
 
-Foreground workloads must remain in their process group. Run through a systemd
-control group for crash containment when using workloads with descendants.
-The direct child also receives a parent-death signal. Firmware retains emergency
-cooling if the controller is killed; abrupt death cannot guarantee restoration
-of mutable asusd/PPT/clock state. Verify/reapply the declaration after such an
-exit before resuming qualification.
+Foreground workloads must stay in their process group. For workloads with
+descendants, use a systemd control group to contain crashes. The direct child
+also receives a parent-death signal. If the controller is killed, firmware
+retains emergency cooling, but restoration of mutable asusd/PPT/clock state is
+not guaranteed. Verify/reapply the declaration after an abrupt controller exit
+before resuming qualification.
 
 `--yield-to-amc[=AMC]` shares the machine with [AMC](https://codeberg.org/caniko/amc)
-admission. While a request of the capture user's coordinator (the caller's
-without `--capture-user`) waits for capacity, the benchmark stops the workload,
-keeps the trial curve, and waits for those requests to finish. It then restarts
-the workload and repeats the interrupted settle/measurement window; the report
-counts `amc_yields`. Requests blocked only by a pause marker or an unavailable
-native manager are ignored. Yield time counts against `--duration-seconds`, and
-the workload must tolerate being restarted. Do not admit the workload itself
-through that coordinator: its own queued request would look like a waiter.
+admission. When any request in the capture user's coordinator (the caller's
+without `--capture-user`) waits for capacity, the benchmark stops the workload
+and keeps the trial curve until those requests finish. It then restarts the
+workload and repeats the interrupted settle/measurement window. The report
+counts `amc_yields`. The benchmark ignores requests blocked only by a pause
+marker or an unavailable native manager. Yield time counts against
+`--duration-seconds`; the workload must tolerate restarts. Do not admit the
+workload through that coordinator: its own queued request would look like a
+waiter.
 
-An optional monotonically increasing `--throughput-counter` supplies a
-workload-owned completed-work counter. Retain workload verification and
-throughput results alongside the report. A cooling sweep alone does not prove
+Optional `--throughput-counter` uses a monotonically increasing counter owned
+by the workload to track completed work. Keep workload verification and
+throughput results with the report: a cooling sweep alone does not prove
 acceptable application performance.
 
 ```sh
@@ -95,15 +96,16 @@ sc acoustic analyze --report /run/nomad-cpu-acoustic.json
 sc acoustic envelope --reports /path/to/case-1.json /path/to/case-2.json --out /path/to/common-envelope.json
 ```
 
-Failed, unrestored, inconsistent or inconclusive reports cannot be promoted by
-these commands. Envelope synthesis intersects **measured joint pairs**; it
-does not combine independently selected CPU/GPU minima into an untested pair.
+These commands cannot promote failed, unrestored, inconsistent or inconclusive
+reports. Envelope synthesis intersects **measured joint pairs**; it does not
+combine independent CPU/GPU minima into an untested pair.
 The output remains a candidate until all intended scopes pass acceptance.
 
 ## Everyday enforcement
 
-`services.smartcool.asusd.quietControl` supplies a watchdog-supervised power
-controller. `QuietPolicy.pkl` defines its input; validate it without hardware:
+`services.smartcool.asusd.quietControl` provides a watchdog-supervised power
+controller. `QuietPolicy.pkl` defines the input, which you can validate without
+hardware:
 
 ```sh
 sc acoustic validate-policy --config /path/to/quiet.pkl
@@ -116,20 +118,20 @@ temperature rise reduces CPU PPT and NVIDIA clocks first; recovery requires a
 cool margin and dwell. Emergency fan requests use actual emergency temperature
 or a telemetry/fan fault and remain protected by hysteresis across profile
 changes. NVIDIA runtime suspension is distinct from missing required telemetry.
-Driver/curve/RPM errors do not qualify as silence.
+Driver/curve/RPM errors do not count as silence.
 
-The policy includes measured fan-start PWM, a qualification identifier and exact
-DMI, BIOS, kernel, NVIDIA-driver and GPU identities. Identity drift requires
-requalification. ASUS PPT limits are discovered and read back; reduced power
-uses device minima, not an assumed common minimum for all three controls.
-The supervisor owns NVIDIA locked clocks while active. Firmware, asusd and the
-supervisor retain distinct responsibilities; the manual SmartCool hwmon daemon
-must not control the same fans.
+The policy records measured fan-start PWM, a qualification identifier and exact
+DMI, BIOS, kernel, NVIDIA-driver and GPU identities. Requalify if an identity
+changes. ASUS PPT limits are discovered and read back. Reduced power
+uses device minima, not one assumed minimum for all three controls. While
+active, the supervisor owns NVIDIA locked clocks. Firmware, asusd and the
+supervisor have distinct responsibilities; the manual SmartCool hwmon daemon
+must not control those fans.
 
 Before runtime promotion, qualify CPU, verified NVIDIA GPU, combined load,
 short bursts, recovery, all platform profiles, physical/mobile states,
-AC/battery changes, GameMode, suspend/resume and interruption. Verify power
-reduction actually reduces heat under load. Test emergency/fault decisions with
+AC/battery changes, GameMode, suspend/resume and interruption. Verify that
+reducing power reduces heat under load. Test emergency/fault decisions with
 simulated telemetry; do not deliberately overheat the machine. Acoustic knees,
-safe emergency boundaries and the performance cost are measurement outputs,
-not values inferred from a successful build.
+safe emergency boundaries and performance cost are measurement outputs; a
+successful build does not establish them.

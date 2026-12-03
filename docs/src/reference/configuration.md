@@ -1,24 +1,24 @@
 # Configuration
 
-SmartCool configuration is evaluated from Pkl into `sc_core::config::Config`.
-The canonical schema is available at `pkl/SmartCoolConfig.pkl`, and user
-configuration files can `amends` it for Pkl-side structure checks.
+SmartCool evaluates Pkl into `sc_core::config::Config`. User configurations
+can use `amends` with the canonical schema, `pkl/SmartCoolConfig.pkl`, for
+Pkl-side structure checks.
 
 Top-level fields:
 
-- `poll_interval_ms`: daemon poll interval in milliseconds. Must be greater than zero.
+- `poll_interval_ms`: daemon poll interval in milliseconds; must be positive.
 - `derivative`: derivative boost configuration.
 - `sensors`: temperature sensor definitions. At least one is required unless only `nvidia` is configured.
 - `fans`: PWM fan definitions. At least one is required unless only `nvidia` is configured.
 - `nvidia`: optional list of NVIDIA GPUs driven through NVML (see below).
-- `tuning`: accepted for compatibility with older configurations and ignored.
-- `hysteresis`: optional degrees C (default `0`). A falling sensor reading must drop more than this below its held value before the fan curves follow it down; rises apply at once. `sc-nixgen` writes `3` into generated configs.
+- `tuning`: accepted for backward compatibility but ignored.
+- `hysteresis`: optional, in degrees C (default `0`). Fan curves follow a falling reading only when it drops more than this amount below its held value. Rises apply immediately. `sc-nixgen` writes `3` in generated configs.
 
 `derivative` fields:
 
-- `window_size`: rolling sample window. Must be at least `2`.
-- `boost_threshold`: finite, non-negative temperature rise threshold in C/s that triggers proactive PWM boost.
-- `decay_rate`: finite, non-negative PWM units per tick used to relax derivative boost.
+- `window_size`: rolling sample window of at least `2`.
+- `boost_threshold`: finite, non-negative threshold for proactive PWM boost, in C/s of temperature rise.
+- `decay_rate`: finite, non-negative PWM units per tick by which derivative boost relaxes.
 
 Each sensor has:
 
@@ -36,7 +36,7 @@ Each fan has:
 - `topology`: physical position, airflow direction, and optional group.
 - `sensors`: names of sensors that drive the fan.
 - `curve`: temperature-to-PWM points sorted by ascending temperature.
-- `sensor_curves`: optional list of `{ sensor, curve }` for linked sensors whose normal range differs, such as a GPU junction next to CPU Tctl. Sensors without one use `curve`. The fan runs at the highest PWM any linked sensor asks for.
+- `sensor_curves`: optional list of `{ sensor, curve }` for linked sensors with different normal ranges, such as a GPU junction next to CPU Tctl. Any linked sensor without a `sensor_curves` entry uses `curve`. The fan uses the highest PWM requested by any linked sensor.
 
 Supported fan positions are `front`, `rear`, `top`, `bottom`, `side`, `cpu_cooler`, and `gpu_cooler`.
 
@@ -50,9 +50,14 @@ Curve validation requires:
 - Every sensor referenced by a fan exists in `sensors`.
 - Each `sensor_curves` entry names a sensor linked to that fan, at most once, and its curve follows the same rules.
 
-If any sensor linked to a fan is unavailable or outside `0<temp<=150C`, the daemon commands that fan to PWM `255` until every linked sensor is valid again. Sensors on a runtime-suspended GPU are skipped instead; a fan whose linked sensors are all suspended idles at its curve floor.
+If any sensor linked to a fan is unavailable or outside `0<temp<=150C`, the
+daemon commands PWM `255` for that fan until all its linked sensors are valid
+again. It skips sensors on runtime-suspended GPUs instead. If all linked
+sensors are suspended, the fan idles at its curve floor.
 
-The daemon no longer estimates fan/sensor coupling online: PWM and temperature are coupled by the control loop, so those estimates were structurally biased. Use `sc-nixgen benchmark` to measure coupling with an open-loop benchmark.
+The daemon no longer estimates fan/sensor coupling online: the control loop
+couples PWM and temperature, making those estimates structurally biased.
+Measure coupling in open loop with `sc-nixgen benchmark`.
 
 ## NVIDIA fans
 
@@ -62,11 +67,19 @@ Each `nvidia` entry controls the fans of one GPU through NVML (`libnvidia-ml.so.
 - `hysteresis`: optional degrees C (default `0`); a falling temperature must drop more than this below the held value before the curve follows it down.
 - `fans`: list of `{ index, disabled = false, curve }`. `curve` is a list of `{ temp, percent }` points.
 
-Validation requires strictly ascending temperatures, non-decreasing percents within `0..=100`, at least two points for every enabled fan, and unique fan indexes. At startup every `index` must be below the driver's `num_fans`.
+Validation requires strictly ascending temperatures, non-decreasing percents
+in `0..=100`, at least two points per enabled fan, and unique fan indexes. At
+startup, every `index` must be below the driver's `num_fans`.
 
-Each tick the GPU temperature is read, each enabled fan gets its interpolated percent clamped to the driver's min/max range, and disabled fans get the minimum. If the minimum is above `0` the firmware forbids a full stop; a warning is logged once. If the temperature cannot be read, every enabled fan is commanded to the maximum. On shutdown, error, or panic the driver's automatic control is restored.
+Each tick, SmartCool reads GPU temperature, gives enabled fans their
+interpolated percent clamped to the driver's min/max range, and sets disabled
+fans to the minimum. A minimum above `0` means firmware forbids a full stop;
+SmartCool logs a warning once. If it cannot read the temperature, it commands
+every enabled fan to the maximum. SmartCool restores automatic driver control
+on shutdown, error, or panic.
 
-When `num_fans` is `1` the fans share one controller, so a `disabled` fan is refused at startup; unplug the fan header instead.
+When `num_fans` is `1`, the fans share a controller, so SmartCool rejects a
+`disabled` fan at startup; unplug the fan header instead.
 
 ```nix
 services.smartcool.nvidia = [
