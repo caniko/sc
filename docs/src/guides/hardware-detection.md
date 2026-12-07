@@ -61,10 +61,14 @@ nix run .#sc-nixgen -- benchmark --topology topology.pkl --apply
 ```
 
 Benchmark fan PWM writes use the same transaction-safe restoration path; GPU
-stress separately changes AMD performance levels and attempts to restore them.
-Verify both fan control and GPU performance mode after a failure or abrupt exit.
-The benchmark can generate a Nix module only after an applied run collects
-tuning data.
+stress separately changes the performance mode on **every** discovered `amdgpu`
+card that exposes the sysfs control (not only cards whose sensors the benchmark
+resolved) and attempts to restore them. Verify fan control and every affected
+AMD GPU's performance mode after a failure or abrupt exit.
+`--generate-nix` requires an applied run, can still write a module even when no
+CPU or GPU stress phase ran, and—unlike detection output—sets
+`services.smartcool.enable = true`; review the generated module before
+importing and activating it.
 
 Each controllable direct cooler and ungrouped case-fan channel is a sweep unit;
 controllable channels in a case-fan `group` are swept together. The benchmark
@@ -90,9 +94,10 @@ drops beyond the larger of measured noise and 3% of all-max power. If no power
 meter is available, it uses temperature-only selection. It falls back to keeping
 every fan if only some of those resolved GPU directories report power or if a
 selected meter fails to read.
-`--generate-nix` links each fan only to loads that
-need it. Fans no load needs get a reserve curve that holds their floor until
-the sensor passes its target temperature.
+`--generate-nix` links each fan only to loads that need it. Fans no measured
+load needs still keep their coupled or original sensors, and their reserve
+curve holds **base** PWM at the floor until the sensor passes its target
+temperature (derivative boost can raise the actual command sooner).
 
 The detector classifies known CPU chips such as `k10temp`, `coretemp`, and `zenpower`; GPU chips such as `amdgpu`, `nvidia`, and `nouveau`; and common motherboard EC prefixes such as `nct6`, `it8`, `w83`, `f71`, and `asus`.
 
