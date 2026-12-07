@@ -53,7 +53,8 @@ CPU-only runs on hosts without an NVIDIA display device can omit `--gpu`,
 while hosts with multiple NVIDIA display devices remain unsupported for
 applied benchmarks.
 `--gpu-clock-mhz` takes exclusive ownership of the trial's NVIDIA clock request
-and resets it to driver defaults on exit; it cannot preserve an unrelated
+and attempts to reset it to driver defaults during cleanup (check the clock
+policy after a failure or abrupt exit); it cannot preserve an unrelated
 pre-existing lock. Do not share that control with another clock manager.
 
 The benchmark:

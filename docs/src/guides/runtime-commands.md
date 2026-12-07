@@ -109,7 +109,10 @@ sc asusd reset --profile quiet
 sc asusd reset --profile quiet --apply
 ```
 
-Reset also snapshots the profile and restores it if reset or read-back verification fails. The active platform profile is checked and preserved across both operations.
+Reset also snapshots the profile; if reset or read-back verification fails,
+SmartCool attempts to restore the saved curves and original active profile, and
+reports rollback failures. Verify fan control after a failure. The active
+platform profile is checked and preserved across both operations.
 
 These persistent `asusd` firmware curves are separate from `sc daemon`, which
 continuously reads hwmon temperatures and writes live hwmon PWM from fan curves
@@ -124,7 +127,7 @@ Show every GPU's name, driver, temperature, power, fan count, min/max range, and
 sc nvidia status
 ```
 
-Find which physical fan is which: spin one fan to 100% with the others at the minimum, then restore automatic control (also on Ctrl-C):
+Find which physical fan is which: command the selected fan to the driver-reported maximum and the others to the minimum, then attempt to restore automatic control (also on Ctrl-C; confirm with `sc nvidia status`):
 
 ```sh
 sc nvidia identify --device 0000:01:00.0 --fan 1 --seconds 15

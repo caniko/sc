@@ -74,8 +74,9 @@ startup, every `index` must be below the driver's `num_fans`.
 
 Each tick, SmartCool reads GPU temperature, gives enabled fans their
 interpolated percent clamped to the driver's min/max range, and sets disabled
-fans to the minimum. A minimum above `0` means firmware forbids a full stop;
-SmartCool logs a warning once. If it cannot read the temperature, it commands
+fans to the minimum. If at least one fan is configured as disabled and the
+driver minimum is above `0`, SmartCool warns once per GPU that those fans
+cannot fully stop. If it cannot read the temperature, it commands
 every enabled fan to the maximum. SmartCool attempts to return the fans to
 automatic driver control on shutdown, error, or panic (logging restoration
 failures).
