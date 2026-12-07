@@ -131,6 +131,11 @@ Show every GPU's name, driver, temperature, power, fan count, min/max range, and
 sc nvidia status
 ```
 
+Stop any fan controller managing the target GPU's fans before running
+`sc nvidia identify` or `sc-nixgen benchmark-nvidia --apply`: both write NVML
+fan speeds without coordinating with other controllers, and cleanup requests
+automatic driver defaults rather than restoring a previous manual policy.
+
 Find which physical fan is which: command the selected fan to the driver-reported maximum and the others to the minimum, then attempt to restore automatic control (also on Ctrl-C; confirm with `sc nvidia status`):
 
 ```sh
@@ -139,9 +144,11 @@ sc nvidia identify --device 0000:01:00.0 --fan 1 --seconds 15
 
 Suggest a curve for healthy fans. Start your own GPU load first; the benchmark
 does not generate NVIDIA load. Without `--apply`, it only prints the plan. An
-applied run attempts to return the fans to automatic driver control on exit
-(verify automatic control afterward, e.g. with `sc nvidia status`, as restore
-failures may not be surfaced):
+applied run writes NVML fan speeds directly (stop any controller managing the
+target GPU's fans first) and attempts to return the fans to automatic driver
+control on exit rather than restoring a previous manual policy (verify automatic
+control afterward, e.g. with `sc nvidia status`, as restore failures may not be
+surfaced):
 
 ```sh
 sc-nixgen benchmark-nvidia --device 0000:01:00.0 --disabled-fan 1 --target-c 75 --apply
