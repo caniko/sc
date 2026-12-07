@@ -73,11 +73,13 @@ takes 2 + 3k runs instead of 2·2^k but can miss cheaper sets that cannot be
 reached by dropping one unit at a time.
 
 Both methods record the cheapest set (fewest physical fans at full speed) that
-keeps every target sensor within noise, or at least 1 °C, of the all-max
-temperature. To distinguish throttling from headroom, the benchmark checks that
-CPU package power (RAPL, requires root) or each GPU's board power stays within
-3%. It keeps every fan if only some devices in the heat source report power or
-if a meter misses readings. `--generate-nix` links each fan only to loads that
+keeps every target sensor within the larger of measured noise and 1 °C of the
+all-max temperature. To distinguish throttling from headroom, the benchmark
+rejects CPU package power (RAPL, requires root) or per-GPU board power drops
+beyond the larger of measured noise and 3% of all-max power (if no power meter
+is available, it uses temperature alone). It keeps every fan if only some devices
+in the heat source report power or if a meter misses readings. `--generate-nix`
+links each fan only to loads that
 need it. Fans no load needs get a reserve curve that holds their floor until
 the sensor passes its target temperature.
 

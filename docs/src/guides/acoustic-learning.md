@@ -2,8 +2,10 @@
 
 SmartCool uses an explicitly selected raw internal microphone to measure fan
 noise and reversible joint CPU/GPU firmware fan sweeps to find a repeatable
-noise increase with little extra cooling. Audio samples stay in memory;
-SmartCool retains only digital-level metrics and thermal/fan observations.
+noise increase with little extra cooling. Raw audio stays in memory; reports
+retain derived digital-level measurements, thermal/fan observations, and
+experiment metadata (including workload arguments, hardware identity, and
+capture setup).
 
 These measurements are relative **dBFS**, not calibrated dB(A). The built-in
 microphone does not measure sound at the listener's ear. Keep the laptop
@@ -45,8 +47,9 @@ sc asusd benchmark \
 ```
 
 Add `--apply` before `--` to execute. For GPU and combined loads, supply a
-working NVIDIA workload and `--require-gpu-load`. Every NVIDIA display device
-must be monitored explicitly, even in CPU-only trials.
+working NVIDIA workload and `--require-gpu-load`. A single NVIDIA display
+device must be passed with `--gpu`, even in CPU-only trials; hosts with
+multiple NVIDIA display devices are unsupported for applied benchmarks.
 `--gpu-clock-mhz` takes exclusive ownership of the trial's NVIDIA clock request
 and resets it to driver defaults on exit; it cannot preserve an unrelated
 pre-existing lock. Do not share that control with another clock manager.
@@ -75,7 +78,7 @@ retains emergency cooling, but restoration of mutable asusd/PPT/clock state is
 not guaranteed. Verify/reapply the declaration after an abrupt controller exit
 before resuming qualification.
 
-`--yield-to-amc[=AMC]` shares the machine with [AMC](https://codeberg.org/caniko/amc)
+`--yield-to-amc[=AMC]` shares the machine with [AMC](https://github.com/caniko/amc)
 admission. When any request in the capture user's coordinator (the caller's
 without `--capture-user`) waits for capacity, the benchmark stops the workload
 and keeps the trial curve until those requests finish. It then restarts the

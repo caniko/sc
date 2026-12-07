@@ -83,8 +83,8 @@ capability checks, exact read-back, and rollback. It writes neither
 
 ### Laptop mode
 
-`services.smartcool.asusd.laptopMode.fanStopTemp` limits fan running hours by
-keeping fans stopped as long as the chosen temperatures allow:
+`services.smartcool.asusd.laptopMode.fanStopTemp` requests zero PWM at
+qualifying curve points to reduce fan running hours when temperatures allow:
 
 ```nix
 services.smartcool.asusd.laptopMode.fanStopTemp = {

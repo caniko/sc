@@ -59,7 +59,7 @@ Import the flake's `nixosModules.default` and enable the service on the host:
 }
 ```
 
-Before enabling control, configure the host's sensors, fans, and conservative fan curves. If a linked sensor is missing, the daemon commands full PWM until valid readings return.
+Before enabling control, configure the host's sensors, fans, and conservative fan curves. If a configured sensor cannot be resolved at startup, the daemon aborts before taking manual fan control; if a linked sensor loses readings during operation, the daemon commands full PWM until valid readings return.
 
 `sc-nixgen detect` emits a disabled starter module for review. Review the
 `sc-nixgen benchmark` plan before passing `--apply`; without it, the benchmark

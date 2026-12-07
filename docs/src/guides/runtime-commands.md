@@ -69,14 +69,16 @@ stored configuration. If a write or verification fails, SmartCool restores
 the attempted curves in reverse order. Raw PWM stays on the firmware's `0..255`
 scale, including zero-PWM fan-stop regions.
 
-Verify all declared profiles against stored configuration and the **active** profile against kernel-exposed curve points and enable state:
+Verify all declared profiles against stored configuration and the **active** profile's enable state against the kernel (comparing kernel-exposed curve points for enabled curves):
 
 ```sh
 sc asusd verify --config /etc/smartcool/asusd.pkl --json
 ```
 
-Verification never switches profiles and checks inactive profiles only in asusd
-storage. Unsupported, mismatched, ambiguous, or unreadable active curves fail.
+Verification never switches profiles, checks inactive profiles only in asusd
+storage, and compares kernel curve points only for enabled curves on the active
+profile (for a disabled active curve, only the kernel enable state is checked).
+Unsupported, mismatched, ambiguous, or unreadable active curves fail.
 Kernel curve attributes show driver state, not an independent EC read-back;
 matching points do not prove the physical fans stopped.
 
@@ -109,8 +111,9 @@ sc asusd reset --profile quiet --apply
 Reset also snapshots the profile and restores it if reset or read-back verification fails. The active platform profile is checked and preserved across both operations.
 
 These persistent `asusd` firmware curves are separate from `sc daemon`, which
-continuously reads hwmon temperatures and writes live hwmon PWM using
-SmartCool's derivative tracking and thermal integrals.
+continuously reads hwmon temperatures and writes live hwmon PWM from fan curves
+and derivative boost, reporting thermal integrals separately through
+`sc tuning`.
 
 ## NVIDIA fans
 
@@ -127,8 +130,9 @@ sc nvidia identify --device 0000:01:00.0 --fan 1 --seconds 15
 ```
 
 Suggest a curve for healthy fans. Start your own GPU load first; the benchmark
-does not generate NVIDIA load. Without `--apply`, it only prints the plan. It
-restores fan state on exit:
+does not generate NVIDIA load. Without `--apply`, it only prints the plan. An
+applied run attempts to return the fans to automatic driver control on exit
+(logging restoration failures):
 
 ```sh
 sc-nixgen benchmark-nvidia --device 0000:01:00.0 --disabled-fan 1 --target-c 75 --apply

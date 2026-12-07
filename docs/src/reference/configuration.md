@@ -12,7 +12,7 @@ Top-level fields:
 - `fans`: PWM fan definitions. At least one is required unless only `nvidia` is configured.
 - `nvidia`: optional list of NVIDIA GPUs driven through NVML (see below).
 - `tuning`: accepted for backward compatibility but ignored.
-- `hysteresis`: optional, in degrees C (default `0`). Fan curves follow a falling reading only when it drops more than this amount below its held value. Rises apply immediately. `sc-nixgen` writes `3` in generated configs.
+- `hysteresis`: optional, in degrees C (default `0`). Fan curves follow a falling reading only when it drops more than this amount below its held value. Rises apply immediately. `sc-nixgen` writes `0` during detection, preserves the input when generating without usable tuning data, and writes at least `3` when generating with tuning data.
 
 `derivative` fields:
 
@@ -50,10 +50,12 @@ Curve validation requires:
 - Every sensor referenced by a fan exists in `sensors`.
 - Each `sensor_curves` entry names a sensor linked to that fan, at most once, and its curve follows the same rules.
 
-If any sensor linked to a fan is unavailable or outside `0<temp<=150C`, the
-daemon commands PWM `255` for that fan until all its linked sensors are valid
-again. It skips sensors on runtime-suspended GPUs instead. If all linked
-sensors are suspended, the fan idles at its curve floor.
+A configured sensor that cannot be resolved at startup aborts startup before
+manual fan control is taken. During operation, if any sensor linked to a fan
+loses readings or falls outside `0<temp<=150C`, the daemon commands PWM `255`
+for that fan until all its linked sensors are valid again. It skips sensors on
+runtime-suspended GPUs instead. If all linked sensors are suspended, the fan
+idles at its curve floor.
 
 The daemon no longer estimates fan/sensor coupling online: the control loop
 couples PWM and temperature, making those estimates structurally biased.
@@ -75,8 +77,9 @@ Each tick, SmartCool reads GPU temperature, gives enabled fans their
 interpolated percent clamped to the driver's min/max range, and sets disabled
 fans to the minimum. A minimum above `0` means firmware forbids a full stop;
 SmartCool logs a warning once. If it cannot read the temperature, it commands
-every enabled fan to the maximum. SmartCool restores automatic driver control
-on shutdown, error, or panic.
+every enabled fan to the maximum. SmartCool attempts to return the fans to
+automatic driver control on shutdown, error, or panic (logging restoration
+failures).
 
 When `num_fans` is `1`, the fans share a controller, so SmartCool rejects a
 `disabled` fan at startup; unplug the fan header instead.
