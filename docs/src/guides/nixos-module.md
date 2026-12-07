@@ -1,14 +1,12 @@
 # NixOS Module
 
-SmartCool provides a NixOS module at `nixosModules.default`.
-
-The module defines `services.smartcool` with these options:
+SmartCool's NixOS module, `nixosModules.default`, defines `services.smartcool`:
 
 - `enable`: starts the SmartCool daemon.
-- `package`: package used for the daemon binary.
-- `settings`: attribute set serialized to `/etc/smartcool/config.pkl`.
+- `package`: provides the daemon binary.
+- `settings`: attribute set the module serializes to `/etc/smartcool/config.pkl`.
 
-A minimal shape looks like this:
+Example configuration shape:
 
 ```nix
 {
@@ -47,7 +45,8 @@ When enabled, the service:
 
 ## asusd Firmware Curves
 
-`services.smartcool.asusd` independently manages firmware curves through `asusd`; it does not enable the SmartCool hwmon daemon. `services.asusd.enable` must already be enabled.
+`services.smartcool.asusd` manages firmware curves through `asusd` without
+enabling the SmartCool hwmon daemon. `services.asusd.enable` must already be `true`.
 
 ```nix
 {
@@ -76,11 +75,16 @@ When enabled, the service:
 
 Profile names are `balanced`, `performance`, `quiet`, `low_power`, and `custom`; fan names are `CPU`, `GPU`, and `MID`. Every curve has exactly eight non-decreasing temperatures at or below 100°C and eight non-decreasing raw PWM values in `0..255`.
 
-The module writes `/etc/smartcool/asusd.pkl` and starts `smartcool-asusd.service` after and as part of `asusd.service`. The oneshot runs `sc asusd apply --config /etc/smartcool/asusd.pkl --apply`, so it uses the same capability checks, exact read-back, and rollback behavior as the CLI. It does not write `fan_curves.ron` or `services.asusd.fanCurvesConfig`.
+The module writes `/etc/smartcool/asusd.pkl` and starts `smartcool-asusd.service`
+after and as part of `asusd.service`. The oneshot runs
+`sc asusd apply --config /etc/smartcool/asusd.pkl --apply` with the CLI's
+capability checks, exact read-back, and rollback. It writes neither
+`fan_curves.ron` nor `services.asusd.fanCurvesConfig`.
 
 ### Laptop mode
 
-`services.smartcool.asusd.laptopMode.fanStopTemp` keeps fans stopped for as long as the chosen temperatures allow, to limit fan running hours:
+`services.smartcool.asusd.laptopMode.fanStopTemp` requests zero PWM at
+qualifying curve points to reduce fan running hours when temperatures allow:
 
 ```nix
 services.smartcool.asusd.laptopMode.fanStopTemp = {
@@ -89,6 +93,15 @@ services.smartcool.asusd.laptopMode.fanStopTemp = {
 };
 ```
 
-In every profile, curve points at or below a fan's stop temperature request zero PWM (`laptop_fan_stop_c` in the Pkl config). The firmware interpolates the ramp from the last stopped point and owns start/stop hysteresis. The final curve point is never rewritten, so a stop temperature at or above it is rejected. A stored zero is a request, not proof: confirm with `sc asusd monitor --expect-stopped`, and choose temperatures the chassis and battery tolerate without airflow.
+In every profile, points at or below a fan's stop temperature
+(`laptop_fan_stop_c` in the Pkl config) request zero PWM. Firmware interpolates
+the ramp from the last stopped point and owns start/stop hysteresis. SmartCool
+leaves the final point intact and rejects stop temperatures at or above it.
+A stored zero is only a request: confirm fan stop with
+`sc asusd monitor --expect-stopped`. Choose temperatures the chassis and
+battery tolerate without airflow.
 
-Firmware curves are stored and activated by `asusd` when platform profiles change. By contrast, `services.smartcool.enable` starts a live controller that continuously drives hwmon PWM channels from sensor readings. Do not enable the live daemon merely to use firmware curves.
+`asusd` stores firmware curves and activates them on platform profile changes.
+`services.smartcool.enable` instead starts a live controller that drives hwmon
+PWM channels continuously from sensor readings. Do not enable it just to use
+firmware curves.
