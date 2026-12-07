@@ -132,7 +132,8 @@ sc nvidia identify --device 0000:01:00.0 --fan 1 --seconds 15
 Suggest a curve for healthy fans. Start your own GPU load first; the benchmark
 does not generate NVIDIA load. Without `--apply`, it only prints the plan. An
 applied run attempts to return the fans to automatic driver control on exit
-(logging restoration failures):
+(verify automatic control afterward, e.g. with `sc nvidia status`, as restore
+failures may not be surfaced):
 
 ```sh
 sc-nixgen benchmark-nvidia --device 0000:01:00.0 --disabled-fan 1 --target-c 75 --apply
