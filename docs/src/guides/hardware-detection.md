@@ -91,9 +91,9 @@ takes 2 + 3k runs instead of 2·2^k but can miss cheaper sets that cannot be
 reached by dropping one unit at a time.
 
 Both methods record the cheapest measured set by configured fan count (summing
-topology-declared fan counts per sweep unit, including any group members the
-benchmark could not drive) that keeps every target sensor no more than the
-larger of measured noise and 1 °C
+topology-declared fan counts per sweep unit, including undriveable followers in
+the unit's group, though not an undriveable original group representative) that
+keeps every target sensor no more than the larger of measured noise and 1 °C
 above the all-max temperature. To distinguish throttling from headroom, the
 benchmark reads the first readable CPU RAPL package meter (requires root) and
 only GPU hwmon directories represented by resolved sensors, rejecting power
