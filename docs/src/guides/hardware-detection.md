@@ -28,8 +28,9 @@ Opt in to the short, reversible test:
 nix run .#sc-nixgen -- identify --fan fan1 --apply --duration 5
 ```
 
-The command records the original PWM and control mode and restores both on
-normal exit, errors, panics, or SIGINT/SIGTERM. Do not use `--apply` while a
+The command records the original PWM and control mode and attempts to restore
+both on normal exit, errors, panics, and handled SIGINT/SIGTERM; verify fan
+control after a failure or abrupt termination. Do not use `--apply` while a
 different fan-control daemon is managing the same channel.
 
 Include motherboard embedded-controller sensors:

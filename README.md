@@ -59,14 +59,15 @@ Import the flake's `nixosModules.default` and enable the service on the host:
 }
 ```
 
-Before enabling control, configure the host's sensors, fans, and conservative fan curves. If a configured sensor cannot be resolved at startup, the daemon aborts before taking manual fan control; if a linked sensor loses readings during operation, the daemon commands full PWM until valid readings return.
+Before enabling control, configure the host's sensors, fans, and conservative fan curves. Sensor resolution errors abort startup before manual control. Once control starts, an unreadable or out-of-range linked sensor triggers PWM `255`, even on the first tick; runtime-suspended GPU sensors are skipped.
 
 `sc-nixgen detect` emits a disabled starter module for review. Review the
 `sc-nixgen benchmark` plan before passing `--apply`; without it, the benchmark
 is read-only, and `sc-nixgen identify --fan <name>`
 supports single-channel inspection/test runs. Applied identification and benchmark
-transactions restore each fan's original PWM and control mode on exit, even
-after interruption or failure.
+transactions attempt to restore each fan's original PWM and control mode on
+normal exit, errors, panics, and handled SIGINT/SIGTERM; verify fan control
+after a failure or abrupt termination.
 
 `sc asusd` separately discovers, previews, transactionally applies, and resets
 ASUS firmware fan curves over D-Bus. Read-only `status`, `verify`, and bounded

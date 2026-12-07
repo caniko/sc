@@ -65,9 +65,10 @@ sc asusd apply --config /path/to/asusd.pkl --apply
 
 Before writing, SmartCool verifies every requested profile and fan and
 snapshots each affected curve. It reads back each write exactly from asusd's
-stored configuration. If a write or verification fails, SmartCool restores
-the attempted curves in reverse order. Raw PWM stays on the firmware's `0..255`
-scale, including zero-PWM fan-stop regions.
+stored configuration. If a write or verification fails, SmartCool attempts to
+roll back the attempted curves in reverse order and reports any rollback
+failures. Raw PWM stays on the firmware's `0..255` scale, including zero-PWM
+fan-stop regions.
 
 Verify all declared profiles against stored configuration and the **active** profile's enable state against the kernel (comparing kernel-exposed curve points for enabled curves):
 
