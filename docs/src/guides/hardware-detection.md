@@ -53,8 +53,10 @@ Edit the topology template to match the case layout, then run:
 nix run .#sc-nixgen -- benchmark --topology topology.pkl
 ```
 
-The benchmark is read-only unless you pass `--apply`. Review the topology and
-confirm a recovery path first:
+The benchmark is read-only unless you pass `--apply`. Like `identify --apply`,
+`benchmark --apply` takes manual PWM control without coordinating with an
+existing controller—stop any controller managing the affected channels, review
+the topology, and confirm a recovery path first:
 
 ```sh
 nix run .#sc-nixgen -- benchmark --topology topology.pkl --apply
@@ -103,7 +105,10 @@ original sensors, and their reserve curve holds **base** PWM at the floor until
 the sensor passes its target temperature (derivative boost can raise the actual
 command sooner). If no stress phase ran, `--generate-nix` keeps the original
 sensor links and curves for the remaining controllable fans rather than
-generating tuned load curves.
+generating tuned load curves. Because it can still emit `services.smartcool.enable = true`
+even when no sensors resolved (leaving empty sensor links that the daemon
+rejects at startup), keep the service disabled until at least one valid sensor
+is configured and every fan has a valid sensor link.
 
 The detector classifies known CPU chips such as `k10temp`, `coretemp`, and `zenpower`; GPU chips such as `amdgpu`, `nvidia`, and `nouveau`; and common motherboard EC prefixes such as `nct6`, `it8`, `w83`, `f71`, and `asus`.
 
