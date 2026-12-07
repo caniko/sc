@@ -36,7 +36,7 @@ Each fan has:
 - `topology`: physical position, airflow direction, and optional group.
 - `sensors`: names of sensors that drive the fan.
 - `curve`: temperature-to-PWM points sorted by ascending temperature.
-- `sensor_curves`: optional list of `{ sensor, curve }` for linked sensors with different normal ranges, such as a GPU junction next to CPU Tctl. Any linked sensor without a `sensor_curves` entry uses `curve`. The fan uses the highest PWM requested by any linked sensor.
+- `sensor_curves`: optional list of `{ sensor, curve }` for linked sensors with different normal ranges, such as a GPU junction next to CPU Tctl. Any linked sensor without a `sensor_curves` entry uses `curve`. The highest request sets the base PWM; derivative boost can raise the final PWM.
 
 Supported fan positions are `front`, `rear`, `top`, `bottom`, `side`, `cpu_cooler`, and `gpu_cooler`.
 

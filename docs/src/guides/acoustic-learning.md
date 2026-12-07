@@ -115,6 +115,11 @@ hardware:
 
 ```sh
 sc acoustic validate-policy --config /path/to/quiet.pkl
+```
+
+Start live control on the qualified host:
+
+```sh
 sc asusd supervise --config /path/to/quiet.pkl
 ```
 

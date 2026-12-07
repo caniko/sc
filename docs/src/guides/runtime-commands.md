@@ -97,7 +97,8 @@ either profile read (before or after the sample) differs from the starting
 profile; with `--expect-stopped`, any failed sample fails the run.
 
 JSON monitoring emits a `type: "sample"` object per sample, then a
-`type: "summary"` object with sample counts and maximum RPM per expected fan.
+`type: "summary"` object with sample counts and maximum RPM per expected fan
+across samples with valid readings for every expected fan; the map can be empty.
 `--expect-stopped` exits unsuccessfully unless **every** sample reports
 readable zero RPM for every fan listed by `asusd` for that profile. Duration is
 bounded to 1–86400 seconds and intervals to 250–60000 milliseconds. This proves

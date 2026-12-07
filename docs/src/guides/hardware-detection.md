@@ -81,10 +81,12 @@ reached by dropping one unit at a time.
 Both methods record the cheapest set (fewest physical fans at full speed) that
 keeps every target sensor no more than the larger of measured noise and 1 °C
 above the all-max temperature. To distinguish throttling from headroom, the
-benchmark rejects CPU package power (RAPL, requires root) or per-GPU board power
-drops beyond the larger of measured noise and 3% of all-max power (if no power
-meter is available, it uses temperature alone). It keeps every fan if only some
-devices in the heat source report power or if a meter misses readings.
+benchmark reads the first readable CPU RAPL package meter (requires root) and
+only GPU hwmon directories represented by resolved sensors, rejecting power
+drops beyond the larger of measured noise and 3% of all-max power. If no power
+meter is available, it uses temperature-only selection. It falls back to keeping
+every fan if only some of those resolved GPU directories report power or if a
+selected meter fails to read.
 `--generate-nix` links each fan only to loads that
 need it. Fans no load needs get a reserve curve that holds their floor until
 the sensor passes its target temperature.
