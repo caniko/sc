@@ -92,15 +92,17 @@ sc asusd monitor --duration-seconds 900 --interval-ms 5000 --expect-stopped --js
 Read-only monitoring needs neither the SmartCool daemon nor writable PWM
 controls. Each sample rediscovers hwmon chips and labels, including ASUS
 RPM-only fans. Missing/unreadable RPM is unknown, never zero. Monitoring polls
-GPU inputs only when runtime PM reports the device active. A profile change
-invalidates later samples; rerun after the profile settles.
+GPU inputs only when runtime PM reports the device active. A sample fails if
+either profile read (before or after the sample) differs from the starting
+profile; with `--expect-stopped`, any failed sample fails the run.
 
 JSON monitoring emits a `type: "sample"` object per sample, then a
 `type: "summary"` object with sample counts and maximum RPM per expected fan.
-`--expect-stopped` exits unsuccessfully unless **every** sample reports readable zero RPM for
-every ASUS fan discovered through asusd. Duration is bounded to 1–86400 seconds
-and intervals to 250–60000 milliseconds. This proves fan stop at sample times,
-not continuous silence between samples or under untested workloads.
+`--expect-stopped` exits unsuccessfully unless **every** sample reports
+readable zero RPM for every fan listed by `asusd` for that profile. Duration is
+bounded to 1–86400 seconds and intervals to 250–60000 milliseconds. This proves
+zero reported RPM at sample times for those fans, not continuous physical
+silence between samples or under untested workloads.
 
 Reset one profile to its firmware defaults, first as a preview and then explicitly:
 
@@ -111,8 +113,9 @@ sc asusd reset --profile quiet --apply
 
 Reset also snapshots the profile; if reset or read-back verification fails,
 SmartCool attempts to restore the saved curves and original active profile, and
-reports rollback failures. Verify fan control after a failure. The active
-platform profile is checked and preserved across both operations.
+reports rollback failures. Verify fan control after a failure. Apply and reset
+both check that the active profile is unchanged. Reset read-back checks the fan
+set, not the default curve points.
 
 These persistent `asusd` firmware curves are separate from `sc daemon`, which
 continuously reads hwmon temperatures and writes live hwmon PWM from fan curves

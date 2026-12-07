@@ -63,13 +63,15 @@ nix run .#sc-nixgen -- benchmark --topology topology.pkl --apply
 Benchmark writes use the same transaction-safe restoration path. The benchmark
 can generate a Nix module only after an applied run collects tuning data.
 
-Each direct cooler and each case-fan `group` is a sweep unit. The benchmark
+Each controllable direct cooler and ungrouped case-fan channel is a sweep unit;
+controllable channels in a case-fan `group` are swept together. The benchmark
 runs only phases with corresponding sensors, and the built-in GPU stressor
 requires AMD GPU clock controls. Under CPU stress and then GPU stress, each
 unit runs at full speed or its requested floor (30 PWM for coolers, 0 for case
 fans; if a driver rejects a request with `EINVAL`, the benchmark tries higher
-PWM values). With up to four units, the benchmark tests every
-combination in Gray-code order and then in reverse, canceling linear heat soak.
+PWM values). With up to four units, the benchmark tests every combination in
+Gray-code order and then in reverse, balancing run order; the analysis fits
+linear drift using actual sample times.
 With more units, it starts all fans at full speed and uses backward elimination.
 It tries dropping one unit at a time, largest first, measures each candidate
 twice around an all-max reference, and keeps the drop if the reduced set passes. That

@@ -50,11 +50,11 @@ Curve validation requires:
 - Every sensor referenced by a fan exists in `sensors`.
 - Each `sensor_curves` entry names a sensor linked to that fan, at most once, and its curve follows the same rules.
 
-Sensor resolution errors abort startup before manual control. Once control
-starts, an unreadable or out-of-range (outside `0<temp<=150C`) linked sensor
-triggers PWM `255` for that fan until all its linked sensors are valid again,
-even on the first tick; runtime-suspended GPU sensors are skipped. If all
-linked sensors are suspended, the fan idles at its curve floor.
+Sensor resolution errors abort startup before manual control. On every tick,
+including the first, any unreadable or out-of-range (outside `0<temp<=150C`)
+linked sensor that is not skipped triggers PWM `255` for that fan.
+Runtime-suspended GPU sensors are skipped; if all linked sensors are skipped,
+the fan idles at its default curve floor.
 
 The daemon no longer estimates fan/sensor coupling online: the control loop
 couples PWM and temperature, making those estimates structurally biased.
