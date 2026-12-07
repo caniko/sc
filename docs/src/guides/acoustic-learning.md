@@ -117,7 +117,11 @@ hardware:
 sc acoustic validate-policy --config /path/to/quiet.pkl
 ```
 
-Start live control on the qualified host:
+Start live control on the qualified NixOS host through
+`smartcool-asusd-quiet.service` (configured by
+`services.smartcool.asusd.quietControl`, which provides the systemd watchdog,
+restart-on-failure, and resume handling). For a manual foreground run without
+those service protections:
 
 ```sh
 sc asusd supervise --config /path/to/quiet.pkl

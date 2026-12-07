@@ -60,8 +60,11 @@ confirm a recovery path first:
 nix run .#sc-nixgen -- benchmark --topology topology.pkl --apply
 ```
 
-Benchmark writes use the same transaction-safe restoration path. The benchmark
-can generate a Nix module only after an applied run collects tuning data.
+Benchmark fan PWM writes use the same transaction-safe restoration path; GPU
+stress separately changes AMD performance levels and attempts to restore them.
+Verify both fan control and GPU performance mode after a failure or abrupt exit.
+The benchmark can generate a Nix module only after an applied run collects
+tuning data.
 
 Each controllable direct cooler and ungrouped case-fan channel is a sweep unit;
 controllable channels in a case-fan `group` are swept together. The benchmark
