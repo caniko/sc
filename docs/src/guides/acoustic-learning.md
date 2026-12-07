@@ -72,10 +72,11 @@ The benchmark:
 - stops the workload's process group before restoring fan and power requests
   on normal failure, deadline or interruption;
 - preserves newer externally written curves/PPT rather than overwriting them;
-- once a run reaches report generation, atomically retains a metrics-only
-  report, including failure/restoration status (setup failures can exit before
-  writing a report, leaving an earlier report at a reused path—use a unique
-  `--report` path per trial).
+- writes a metrics-only report (including failure/restoration status)
+  atomically when report generation succeeds; any failure before atomic
+  replacement (during setup, hardware-identity collection, or writing the
+  report) can leave an earlier report at a reused path, so use a unique
+  `--report` path per trial.
 
 Foreground workloads must stay in their process group. For workloads with
 descendants, use a systemd control group to contain crashes. The direct child

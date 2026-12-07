@@ -81,8 +81,10 @@ every enabled fan to the maximum. SmartCool attempts to return the fans to
 automatic driver control on shutdown, error, or panic (logging restoration
 failures).
 
-When `num_fans` is `1`, the fans share a controller, so SmartCool rejects a
-`disabled` fan at startup; unplug the fan header instead.
+When `num_fans` is `1`, SmartCool rejects disabling the only reported fan index
+at startup (one NVML fan index does not establish that multiple physical fans
+share a controller; consult device-specific service guidance before altering
+fan hardware).
 
 ```nix
 services.smartcool.nvidia = [

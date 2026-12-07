@@ -73,7 +73,10 @@ importing and activating it.
 Each controllable direct cooler and ungrouped case-fan channel is a sweep unit;
 controllable channels in a case-fan `group` are swept together. The benchmark
 runs only phases with corresponding sensors, and the built-in GPU stressor
-requires AMD GPU clock controls. Under CPU stress and then GPU stress, each
+requires AMD GPU clock controls (forcing AMD clocks does not launch a GPU
+workload). If a GPU sensor resolves without a compatible AMD card—for example
+on an NVIDIA-only system—the GPU phase fails rather than skips, so the
+benchmark can finish its CPU sweep and then abort without writing tuning data. Under CPU stress and then GPU stress, each
 unit runs at full speed or its requested floor (30 PWM for coolers, 0 for case
 fans; if a driver rejects a request with `EINVAL`, the benchmark tries higher
 PWM values). With up to four units, the benchmark tests every combination in
@@ -94,10 +97,13 @@ drops beyond the larger of measured noise and 3% of all-max power. If no power
 meter is available, it uses temperature-only selection. It falls back to keeping
 every fan if only some of those resolved GPU directories report power or if a
 selected meter fails to read.
-`--generate-nix` links each fan only to loads that need it. Fans no measured
-load needs still keep their coupled or original sensors, and their reserve
-curve holds **base** PWM at the floor until the sensor passes its target
-temperature (derivative boost can raise the actual command sooner).
+When measured load profiles are available, `--generate-nix` links each fan only
+to loads that need it; fans no measured load needs still keep their coupled or
+original sensors, and their reserve curve holds **base** PWM at the floor until
+the sensor passes its target temperature (derivative boost can raise the actual
+command sooner). If no stress phase ran, `--generate-nix` keeps the original
+sensor links and curves for the remaining controllable fans rather than
+generating tuned load curves.
 
 The detector classifies known CPU chips such as `k10temp`, `coretemp`, and `zenpower`; GPU chips such as `amdgpu`, `nvidia`, and `nouveau`; and common motherboard EC prefixes such as `nct6`, `it8`, `w83`, `f71`, and `asus`.
 
