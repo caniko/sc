@@ -47,9 +47,11 @@ sc asusd benchmark \
 ```
 
 Add `--apply` before `--` to execute. For GPU and combined loads, supply a
-working NVIDIA workload and `--require-gpu-load`. A single NVIDIA display
-device must be passed with `--gpu`, even in CPU-only trials; hosts with
-multiple NVIDIA display devices are unsupported for applied benchmarks.
+working NVIDIA workload and `--require-gpu-load`. On hosts where an NVIDIA
+display device is present, pass it with `--gpu`, even in CPU-only trials;
+CPU-only runs on hosts without an NVIDIA display device can omit `--gpu`,
+while hosts with multiple NVIDIA display devices remain unsupported for
+applied benchmarks.
 `--gpu-clock-mhz` takes exclusive ownership of the trial's NVIDIA clock request
 and resets it to driver defaults on exit; it cannot preserve an unrelated
 pre-existing lock. Do not share that control with another clock manager.
