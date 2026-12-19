@@ -1,16 +1,20 @@
+typealias AsusdFan = "CPU" | "GPU" | "MID"
+
+typealias AsusdProfileName = "balanced" | "performance" | "quiet" | "low_power" | "custom"
+
 class FanCurve {
-  fan: "CPU" | "GPU" | "MID"
+  fan: AsusdFan
   temp: Listing<UInt>
   pwm: Listing<UInt>
   enabled: Boolean = true
 }
 
 class Profile {
-  name: "balanced" | "performance" | "quiet" | "low_power" | "custom"
+  name: AsusdProfileName
   curves: Listing<FanCurve>
 }
 
 profiles: Listing<Profile>
 
 /// Laptop mode: per-fan temperature (°C) through which the fan stays stopped.
-laptop_fan_stop_c: Mapping<"CPU" | "GPU" | "MID", UInt> = new {}
+laptop_fan_stop_c: Mapping<AsusdFan, UInt> = new {}

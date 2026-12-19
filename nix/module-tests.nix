@@ -319,12 +319,13 @@ in {
       touch $out
     '';
 
-  module-asusd-assertions = assert hasFailedAssertion missingAsusdSystem "services.smartcool.asusd requires services.asusd.enable";
-  assert hasFailedAssertion emptyProfilesSystem "services.smartcool.asusd.profiles must not be empty";
-  assert hasFailedAssertion unknownProfileSystem "services.smartcool.asusd.profiles contains an unknown profile name";
-  assert hasFailedAssertion invalidCurveSystem "services.smartcool.asusd profiles require at least one unique fan and exactly 8 non-decreasing temp/PWM values";
-  assert hasFailedAssertion decreasingCurveSystem "services.smartcool.asusd profiles require at least one unique fan and exactly 8 non-decreasing temp/PWM values";
-    pkgs.runCommand "smartcool-module-asusd-assertions" {} ''
-      touch $out
-    '';
+  module-asusd-assertions =
+    assert hasFailedAssertion missingAsusdSystem "services.smartcool.asusd requires services.asusd.enable";
+    assert hasFailedAssertion emptyProfilesSystem "services.smartcool.asusd.profiles must not be empty";
+    assert hasFailedAssertion unknownProfileSystem "services.smartcool.asusd.profiles contains an unknown profile name";
+    assert hasFailedAssertion invalidCurveSystem "services.smartcool.asusd profiles require at least one unique fan and exactly 8 non-decreasing temp/PWM values";
+    assert hasFailedAssertion decreasingCurveSystem "services.smartcool.asusd profiles require at least one unique fan and exactly 8 non-decreasing temp/PWM values";
+      pkgs.runCommand "smartcool-module-asusd-assertions" {} ''
+        touch $out
+      '';
 }
