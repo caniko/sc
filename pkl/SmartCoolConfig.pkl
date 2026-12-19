@@ -16,9 +16,13 @@ class SensorConfig {
   hwmon_instance: UInt? = null
 }
 
+typealias FanPosition = "front" | "rear" | "top" | "bottom" | "side" | "cpu_cooler" | "gpu_cooler"
+
+typealias FanDirection = "intake" | "exhaust"
+
 class FanTopology {
-  position: "front" | "rear" | "top" | "bottom" | "side" | "cpu_cooler" | "gpu_cooler"
-  direction: "intake" | "exhaust"
+  position: FanPosition
+  direction: FanDirection
   group: String? = null
 }
 
