@@ -1,7 +1,9 @@
 // Firmware fan control stays with asusd. This supervisor reduces heat before
 // the emergency curve segment and holds recovery until temperatures settle.
+typealias QuietProfileName = "quiet" | "balanced" | "performance"
+
 class Envelope {
-  name: "quiet" | "balanced" | "performance"
+  name: QuietProfileName
   cpu_pwm_ceiling: UInt8
   gpu_pwm_ceiling: UInt8
   cpu_ppt: Listing<Int>
