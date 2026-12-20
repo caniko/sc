@@ -385,7 +385,7 @@ fn step_fan(
     if state.smoothed_pwm.is_none() || emergency_bypass {
         let prev_was_zero = state
             .smoothed_pwm
-            .is_some_and(|p| p.round().clamp(0.0, 255.0) as u8 == 0);
+            .is_none_or(|p| p.round().clamp(0.0, 255.0) as u8 == 0);
         let mut target_pwm = desired_pwm;
         if prev_was_zero && target_pwm > 0 {
             if let Some(start) = fan.min_start_pwm {
@@ -1099,5 +1099,38 @@ mod tests {
             ..enabled_cfg
         };
         assert_eq!(next_boost(0.0, 70.0, 15.0, 100, 2.0, &disabled_cfg), 0.0);
+    }
+
+    #[test]
+    fn startup_first_nonzero_command_applies_min_start_kickstart() {
+        let cpu = base_sensor("cpu");
+        let mut fan = base_fan("fan", vec!["cpu"], vec![point(50, 0), point(100, 200)]);
+        fan.min_start_pwm = Some(50);
+        fan.min_running_pwm = Some(35);
+
+        let mut engine =
+            ControlEngine::new(make_config(vec![cpu], vec![fan], 0, quiet_derivative()));
+
+        // First tick starts at 54 C (curve wants 16 -> clamped to min_running 35,
+        // below min_start 50). Unknown startup fan state must trigger the 2s kick-start.
+        let r54 = reading(54.0);
+        let t0 = engine.step(&TickInput {
+            dt_secs: 1.0,
+            readings: &r54,
+        });
+        assert_eq!(t0.fans[0].desired_pwm, 35);
+        assert_eq!(t0.fans[0].target_pwm, 50);
+
+        let t1 = engine.step(&TickInput {
+            dt_secs: 1.0,
+            readings: &r54,
+        });
+        assert_eq!(t1.fans[0].target_pwm, 50);
+
+        let t2 = engine.step(&TickInput {
+            dt_secs: 1.0,
+            readings: &r54,
+        });
+        assert_eq!(t2.fans[0].target_pwm, 35);
     }
 }

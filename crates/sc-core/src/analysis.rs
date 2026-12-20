@@ -327,10 +327,20 @@ pub fn simulate_config(
                             parked: true,
                         }
                     } else if let Some(&raw) = sample.temps_c.get(trace_name) {
-                        let shifted = (raw + opts.temp_offset_c).clamp(0.1, 150.0);
-                        raw_active.insert(sc.name.clone(), shifted);
+                        let temp_c = if raw.is_finite() && raw > 0.0 && raw <= 150.0 {
+                            let shifted = raw + opts.temp_offset_c;
+                            if shifted.is_finite() && shifted > 0.0 && shifted <= 150.0 {
+                                raw_active.insert(sc.name.clone(), shifted);
+                            }
+                            Some(shifted)
+                        } else {
+                            // Preserve out-of-range readings (e.g. 0 C unpopulated EC channels
+                            // or negative sensor faults) so ControlEngine triggers fail-safe
+                            // identically to the live daemon.
+                            Some(raw)
+                        };
                         SensorReading {
-                            temp_c: Some(shifted),
+                            temp_c,
                             parked: false,
                         }
                     } else {
@@ -1053,5 +1063,104 @@ mod tests {
             .states
             .iter()
             .any(|s| s.state == "180,120,120" && s.buckets.s11_30 == 1));
+    }
+
+    #[test]
+    fn simulate_preserves_zero_and_negative_temperatures_as_fail_safe() {
+        let header = TraceHeader {
+            schema_version: 1,
+            host: "test".into(),
+            started_at_unix_s: 1_700_000_000,
+            interval_ms: 1000,
+            include_ec: true,
+            sensors: vec![TraceSensorMeta {
+                name: "board_pch_chip_temp".into(),
+                hwmon: "asusec".into(),
+                hwmon_instance: None,
+                index: 1,
+                label: Some("PCH".into()),
+            }],
+            fans: vec![TraceFanMeta {
+                name: "fan1".into(),
+                hwmon: "nct6799".into(),
+                hwmon_instance: None,
+                pwm_index: 1,
+            }],
+        };
+
+        let samples: Vec<TraceSample> = [0.0, -5.0, 0.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| TraceSample {
+                elapsed_s: (i * 2) as f64,
+                unix_s: 1_700_000_000.0 + (i * 2) as f64,
+                temps_c: BTreeMap::from([("board_pch_chip_temp".into(), t)]),
+                parked_sensors: Vec::new(),
+                fans: BTreeMap::from([(
+                    "fan1".into(),
+                    TraceFanSample {
+                        pwm: Some(60),
+                        rpm: Some(700),
+                        enable: Some(1),
+                    },
+                )]),
+                power_w: BTreeMap::new(),
+                load_avg_1m: None,
+                cpu_util_pct: None,
+            })
+            .collect();
+
+        let cfg = Config {
+            poll_interval_ms: 2000,
+            hysteresis: 4,
+            derivative: DerivativeConfig {
+                enabled: false,
+                window_size: 10,
+                boost_threshold: 2.0,
+                decay_rate: 0.5,
+            },
+            sensors: vec![SensorConfig {
+                name: "board_pch_chip_temp".into(),
+                hwmon: "asusec".into(),
+                hwmon_instance: None,
+                index: 1,
+                smoothing_tau_s: 0.0,
+                emergency_temp_c: None,
+            }],
+            fans: vec![FanConfig {
+                name: "fan1".into(),
+                hwmon: "nct6799".into(),
+                hwmon_instance: None,
+                pwm_index: 1,
+                sensors: vec!["board_pch_chip_temp".into()],
+                curve: vec![
+                    CurvePoint { temp: 40, pwm: 0 },
+                    CurvePoint { temp: 80, pwm: 255 },
+                ],
+                sensor_curves: Vec::new(),
+                topology: FanTopology {
+                    position: FanPosition::Front,
+                    direction: AirflowDirection::Intake,
+                    group: None,
+                },
+                spin_up_dwell_s: 0.0,
+                max_pwm_step_per_sec: 0.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
+            }],
+            nvidia: Vec::new(),
+            tuning: Default::default(),
+        };
+
+        // Even with a positive temp offset, invalid raw readings stay invalid -> fail-safe 255.
+        for offset in [0.0, 3.0] {
+            let opts = AnalysisOptions {
+                temp_offset_c: offset,
+                ..AnalysisOptions::default()
+            };
+            let sim = simulate_config("invalid", Some(&header), &samples, &cfg, &opts).unwrap();
+            assert_eq!(sim.fans[0].fail_safe_ticks, samples.len());
+            assert_eq!(sim.fans[0].behavior.min_pwm, 255);
+        }
     }
 }

@@ -324,7 +324,9 @@ pub fn optimize_config(
                 if let Some(knee_raw) =
                     measured_knee_pwm(tuning, &fan_config.name, load_prefix, profile)
                 {
-                    let knee = knee_raw.clamp(floor.saturating_add(10), 220);
+                    let knee_low = floor.saturating_add(10);
+                    let knee_high = 220u8.max(knee_low);
+                    let knee = knee_raw.clamp(knee_low, knee_high);
                     let gamma = match profile {
                         OptimizationProfile::Quiet => 2.0,
                         OptimizationProfile::Balanced => 1.5,
@@ -949,5 +951,87 @@ mod tests {
         assert_eq!(reserve_case.curve[0].pwm, 0);
         assert_eq!(reserve_case.curve[1].temp, 95);
         assert_eq!(reserve_case.spin_up_dwell_s, 30.0);
+    }
+
+    #[test]
+    fn high_running_floor_with_measured_knee_does_not_panic() {
+        let config = Config {
+            poll_interval_ms: 2000,
+            hysteresis: 3,
+            derivative: DerivativeConfig {
+                enabled: false,
+                window_size: 10,
+                boost_threshold: 2.0,
+                decay_rate: 0.5,
+            },
+            sensors: vec![SensorConfig {
+                name: "cpu".into(),
+                hwmon: "k10temp".into(),
+                hwmon_instance: None,
+                index: 1,
+                smoothing_tau_s: 0.0,
+                emergency_temp_c: None,
+            }],
+            fans: vec![FanConfig {
+                name: "cpu_fan".into(),
+                hwmon: "nct6799".into(),
+                hwmon_instance: None,
+                pwm_index: 2,
+                sensors: vec!["cpu".into()],
+                curve: vec![
+                    CurvePoint { temp: 40, pwm: 30 },
+                    CurvePoint { temp: 95, pwm: 255 },
+                ],
+                sensor_curves: Vec::new(),
+                topology: FanTopology {
+                    position: FanPosition::CpuCooler,
+                    direction: AirflowDirection::Exhaust,
+                    group: None,
+                },
+                spin_up_dwell_s: 0.0,
+                max_pwm_step_per_sec: 0.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
+            }],
+            nvidia: Vec::new(),
+            tuning: Default::default(),
+        };
+
+        let mut tuning = empty_tuning();
+        tuning.coupling_matrix = vec![sc_core::ipc::CouplingEntry {
+            fan: "cpu_fan".into(),
+            sensor: "cpu".into(),
+            beta: -1.5,
+            r_squared: 0.9,
+        }];
+        tuning.load_profiles = vec![LoadProfile {
+            load: "cpu".into(),
+            sensors: vec!["cpu".into()],
+            needed_fans: vec!["cpu_fan".into()],
+        }];
+        tuning.fan_curves = vec![FanRpmProfile {
+            fan: "cpu_fan".into(),
+            supports_zero_rpm: false,
+            start_pwm: Some(255),
+            min_running_pwm: Some(235),
+            max_rpm: 2000,
+            points: Vec::new(),
+        }];
+        tuning.speed_sweeps = vec![SpeedSweepResult {
+            load: "cpu".into(),
+            fans: vec!["cpu_fan".into()],
+            points: Vec::new(),
+            knee_pwm: Some(180),
+            quiet_knee_pwm: Some(150),
+        }];
+
+        let opt = optimize_config(&config, Some(&tuning), 0.02, OptimizationProfile::Quiet);
+        let cooler = &opt.fans[0];
+        assert_eq!(cooler.curve[0].pwm, 235);
+        assert_eq!(cooler.curve.last().unwrap().pwm, 255);
+        assert!(cooler
+            .curve
+            .windows(2)
+            .all(|w| w[0].temp < w[1].temp && w[0].pwm <= w[1].pwm));
     }
 }

@@ -67,18 +67,26 @@ struct RaplMeter {
 
 impl RaplMeter {
     fn open_cpu_package() -> Option<Self> {
-        let mut zones: Vec<PathBuf> = fs::read_dir("/sys/class/powercap")
+        Self::open_cpu_package_in(Path::new("/sys/class/powercap"))
+    }
+
+    fn open_cpu_package_in(root: &Path) -> Option<Self> {
+        let mut zones: Vec<PathBuf> = fs::read_dir(root)
             .ok()?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
         zones.sort();
         for zone in zones {
-            let name = fs::read_to_string(zone.join("name")).ok()?;
+            let Ok(name) = fs::read_to_string(zone.join("name")) else {
+                continue;
+            };
             if !name.trim().starts_with("package") {
                 continue;
             }
             let energy_path = zone.join("energy_uj");
-            let initial = read_u64(&energy_path)?;
+            let Some(initial) = read_u64(&energy_path) else {
+                continue;
+            };
             let max_uj = read_u64(&zone.join("max_energy_range_uj")).unwrap_or(u64::MAX);
             return Some(Self {
                 energy_path,
@@ -235,16 +243,15 @@ pub fn run(args: ObserveArgs) -> Result<()> {
             fan_samples.insert(fan.name.clone(), TraceFanSample { pwm, rpm, enable });
         }
         for (name, rpm_path) in &tach_only_fans {
-            if let Some(rpm) = read_u32(rpm_path) {
-                fan_samples.insert(
-                    name.clone(),
-                    TraceFanSample {
-                        pwm: None,
-                        rpm: Some(rpm),
-                        enable: None,
-                    },
-                );
-            }
+            let rpm = read_u32(rpm_path);
+            fan_samples.insert(
+                name.clone(),
+                TraceFanSample {
+                    pwm: None,
+                    rpm,
+                    enable: None,
+                },
+            );
         }
 
         let mut power_w = BTreeMap::new();
@@ -314,15 +321,20 @@ fn sleep_interruptibly(shutdown: &AtomicBool, duration: Duration) {
 fn discover_tach_only_fans(
     known_rpm_paths: &std::collections::HashSet<PathBuf>,
 ) -> Vec<(String, PathBuf)> {
-    let Ok(snap) = sc_hwmon::telemetry::read_snapshot(Path::new("/sys/class/hwmon")) else {
+    discover_tach_only_fans_in(Path::new("/sys/class/hwmon"), known_rpm_paths)
+}
+
+fn discover_tach_only_fans_in(
+    hwmon_root: &Path,
+    known_rpm_paths: &std::collections::HashSet<PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    let Ok(snap) = sc_hwmon::telemetry::read_snapshot(hwmon_root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
     for fan in snap.fans {
         if known_rpm_paths.contains(&fan.path) {
-            continue;
-        }
-        if fan.rpm.unwrap_or(0) == 0 {
             continue;
         }
         let suffix = fan
@@ -335,7 +347,12 @@ fn discover_tach_only_fans(
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("fan{}", fan.index));
-        out.push((format!("{}_{}", fan.chip, suffix), fan.path));
+        let mut name = format!("{}_{}", fan.chip, suffix);
+        if !seen_names.insert(name.clone()) {
+            name = format!("{}_{}", name, fan.index);
+            seen_names.insert(name.clone());
+        }
+        out.push((name, fan.path));
     }
     out
 }
@@ -476,5 +493,45 @@ mod tests {
     fn cpu_busy_percentage_computes_delta() {
         assert!((cpu_busy_pct((100, 1000), (150, 1200)).unwrap() - 25.0).abs() < 1e-6);
         assert_eq!(cpu_busy_pct((100, 1000), (100, 1000)), None);
+    }
+
+    #[test]
+    fn rapl_discovery_skips_unreadable_entries_and_finds_package() {
+        let dir = tempfile::tempdir().unwrap();
+        // Sorts before the valid package zone and lacks a `name` file.
+        fs::create_dir(dir.path().join("00-empty")).unwrap();
+        // Valid package name, but missing energy_uj (simulates unreadable counter).
+        let broken_pkg = dir.path().join("01-broken-pkg");
+        fs::create_dir(&broken_pkg).unwrap();
+        fs::write(broken_pkg.join("name"), "package-0\n").unwrap();
+        // Valid readable package zone later in sorted order.
+        let valid_pkg = dir.path().join("02-valid-pkg");
+        fs::create_dir(&valid_pkg).unwrap();
+        fs::write(valid_pkg.join("name"), "package-0\n").unwrap();
+        fs::write(valid_pkg.join("energy_uj"), "123456\n").unwrap();
+        fs::write(valid_pkg.join("max_energy_range_uj"), "999999\n").unwrap();
+
+        let meter = RaplMeter::open_cpu_package_in(dir.path())
+            .expect("should skip unreadable entries and open later package zone");
+        assert_eq!(meter.energy_path, valid_pkg.join("energy_uj"));
+        assert_eq!(meter.max_uj, 999_999);
+    }
+
+    #[test]
+    fn tach_only_discovery_retains_initially_stopped_fans() {
+        let dir = tempfile::tempdir().unwrap();
+        let hw0 = dir.path().join("hwmon0");
+        fs::create_dir(&hw0).unwrap();
+        fs::write(hw0.join("name"), "asusec\n").unwrap();
+        fs::write(hw0.join("fan1_label"), "CPU_Opt\n").unwrap();
+        fs::write(hw0.join("fan1_input"), "0\n").unwrap();
+        fs::write(hw0.join("fan2_label"), "W_PUMP\n").unwrap();
+        fs::write(hw0.join("fan2_input"), "1800\n").unwrap();
+
+        let known = std::collections::HashSet::new();
+        let found = discover_tach_only_fans_in(dir.path(), &known);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|(n, _)| n == "asusec_cpu_opt"));
+        assert!(found.iter().any(|(n, _)| n == "asusec_w_pump"));
     }
 }
