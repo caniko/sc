@@ -420,27 +420,23 @@ fn resolved_fan_limits(
     is_direct: bool,
 ) -> (u8, Option<u8>, Option<u8>) {
     if let Some(rpm_profile) = tuning.fan_curves.iter().find(|p| p.fan == fan_config.name) {
-        if is_direct {
-            let floor = rpm_profile
+        let min_run = rpm_profile.min_running_pwm.filter(|&p| p >= 1);
+        let floor = if is_direct {
+            rpm_profile
                 .min_running_pwm
                 .or(rpm_profile.start_pwm)
                 .unwrap_or(30)
-                .max(20);
-            (floor, None, rpm_profile.min_running_pwm.filter(|&p| p >= 1))
+                .max(20)
+        } else if rpm_profile.supports_zero_rpm {
+            0
         } else {
-            let floor = if rpm_profile.supports_zero_rpm {
-                0
-            } else {
-                rpm_profile.min_running_pwm.unwrap_or(30)
-            };
-            let start = if floor == 0 {
-                rpm_profile.start_pwm.filter(|&p| p >= 1)
-            } else {
-                None
-            };
-            let min_run = rpm_profile.min_running_pwm.filter(|&p| p >= 1);
-            (floor, start, min_run)
-        }
+            rpm_profile.min_running_pwm.unwrap_or(30)
+        };
+        let start = rpm_profile
+            .start_pwm
+            .filter(|&p| p >= 1 && (floor == 0 || p > floor))
+            .map(|s| min_run.map_or(s, |mr| s.max(mr)));
+        (floor, start, min_run)
     } else {
         (
             floor_pwm(&fan_config.topology.position),
@@ -938,6 +934,8 @@ mod tests {
         assert_eq!(cooler.curve.last().unwrap().pwm, 255);
         assert_eq!(cooler.spin_up_dwell_s, 12.0);
         assert_eq!(cooler.max_pwm_step_per_sec, 8.0);
+        assert_eq!(cooler.min_start_pwm, Some(35));
+        assert_eq!(cooler.min_running_pwm, Some(25));
 
         let needed_case = opt.fans.iter().find(|f| f.name == "front").unwrap();
         assert!(needed_case.curve[0].temp >= 76); // direct 66 + 10

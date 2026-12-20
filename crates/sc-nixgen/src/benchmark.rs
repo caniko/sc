@@ -1447,16 +1447,7 @@ fn run_speed_sweep(
             baseline_freq = mean_freq_mhz;
         }
 
-        let over_temp = temps_c.iter().any(|(name, &t)| {
-            let ceiling = if name.starts_with("cpu") {
-                98.0
-            } else if name.contains("junction") {
-                112.0
-            } else {
-                102.0
-            };
-            t >= ceiling
-        });
+        let over_temp = exceeds_sweep_temp_ceiling(&temps_c);
         let severe_power_drop = baseline_power
             .zip(total_power_w)
             .is_some_and(|(base, cur)| base > 0.0 && (base - cur) / base > 0.25);
@@ -1515,6 +1506,9 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
         points
             .iter()
             .filter(|pt| {
+                if exceeds_sweep_temp_ceiling(&pt.temps_c) {
+                    return false;
+                }
                 if clamped {
                     match (ref_pt.power_w, pt.power_w) {
                         (Some(base), Some(cur)) if base > 0.0 => (base - cur) / base <= power_tol,
@@ -1563,6 +1557,22 @@ fn sensor_throttle_c(sensor_name: &str) -> f64 {
     } else {
         90.0
     }
+}
+
+fn sensor_safety_ceiling_c(sensor_name: &str) -> f64 {
+    if sensor_name.starts_with("cpu") {
+        98.0
+    } else if sensor_name.contains("junction") {
+        112.0
+    } else {
+        102.0
+    }
+}
+
+fn exceeds_sweep_temp_ceiling(temps_c: &std::collections::BTreeMap<String, f64>) -> bool {
+    temps_c
+        .iter()
+        .any(|(name, &t)| t >= sensor_safety_ceiling_c(name))
 }
 
 fn phase_sensor_noise_sds(m: &PhaseMeasurement, sensor_names: &[String]) -> Vec<(String, f64)> {
@@ -2506,6 +2516,26 @@ mod stats_tests {
             select_speed_sweep_knees(&with_freq, 0.5),
             (Some(120), Some(90))
         );
+    }
+
+    #[test]
+    fn tjmax_clamped_speed_sweep_excludes_over_temp_aborted_point() {
+        let pt = |pwm: u8, temp: f64, power_w: Option<f64>| SpeedSweepPoint {
+            pwm,
+            fan_rpms: vec![],
+            temps_c: std::collections::BTreeMap::from([("cpu".to_string(), temp)]),
+            power_w,
+            mean_freq_mhz: None,
+        };
+
+        // 60 PWM hit the 98 C safety ceiling and triggered an early abort even though
+        // package power stayed flat; knee selection must exclude it.
+        let pts = vec![
+            pt(60, 98.5, Some(100.0)),
+            pt(155, 95.5, Some(100.0)),
+            pt(255, 95.0, Some(100.0)),
+        ];
+        assert_eq!(select_speed_sweep_knees(&pts, 0.5), (Some(155), Some(155)));
     }
 
     #[test]

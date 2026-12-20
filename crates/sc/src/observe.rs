@@ -51,6 +51,13 @@ struct ReadOnlyFan {
     pwm_path: PathBuf,
     rpm_path: PathBuf,
     enable_path: PathBuf,
+    runtime_status: Option<PathBuf>,
+}
+
+struct TachOnlyFan {
+    name: String,
+    rpm_path: PathBuf,
+    runtime_status: Option<PathBuf>,
 }
 
 struct GpuPowerSource {
@@ -154,6 +161,8 @@ pub fn run(args: ObserveArgs) -> Result<()> {
             pwm_path: df.hwmon_path.join(format!("pwm{}", df.pwm_index)),
             rpm_path: df.hwmon_path.join(format!("fan{}_input", df.pwm_index)),
             enable_path: df.hwmon_path.join(format!("pwm{}_enable", df.pwm_index)),
+            runtime_status: sc_hwmon::is_gpu_chip(&df.hwmon_chip)
+                .then(|| df.hwmon_path.join("device/power/runtime_status")),
         });
     }
 
@@ -237,15 +246,17 @@ pub fn run(args: ObserveArgs) -> Result<()> {
 
         let mut fan_samples = BTreeMap::new();
         for fan in &fans {
-            let pwm = read_u8(&fan.pwm_path);
-            let rpm = read_u32(&fan.rpm_path);
-            let enable = read_u8(&fan.enable_path);
-            fan_samples.insert(fan.name.clone(), TraceFanSample { pwm, rpm, enable });
+            if let Some(sample) = sample_pwm_fan(fan) {
+                fan_samples.insert(fan.name.clone(), sample);
+            }
         }
-        for (name, rpm_path) in &tach_only_fans {
-            let rpm = read_u32(rpm_path);
+        for fan in &tach_only_fans {
+            if fan.runtime_status.as_deref().is_some_and(is_gpu_suspended) {
+                continue;
+            }
+            let rpm = read_u32(&fan.rpm_path);
             fan_samples.insert(
-                name.clone(),
+                fan.name.clone(),
                 TraceFanSample {
                     pwm: None,
                     rpm,
@@ -318,16 +329,26 @@ fn sleep_interruptibly(shutdown: &AtomicBool, duration: Duration) {
     }
 }
 
+fn sample_pwm_fan(fan: &ReadOnlyFan) -> Option<TraceFanSample> {
+    if fan.runtime_status.as_deref().is_some_and(is_gpu_suspended) {
+        return None;
+    }
+    let pwm = read_u8(&fan.pwm_path);
+    let rpm = read_u32(&fan.rpm_path);
+    let enable = read_u8(&fan.enable_path);
+    Some(TraceFanSample { pwm, rpm, enable })
+}
+
 fn discover_tach_only_fans(
     known_rpm_paths: &std::collections::HashSet<PathBuf>,
-) -> Vec<(String, PathBuf)> {
+) -> Vec<TachOnlyFan> {
     discover_tach_only_fans_in(Path::new("/sys/class/hwmon"), known_rpm_paths)
 }
 
 fn discover_tach_only_fans_in(
     hwmon_root: &Path,
     known_rpm_paths: &std::collections::HashSet<PathBuf>,
-) -> Vec<(String, PathBuf)> {
+) -> Vec<TachOnlyFan> {
     let Ok(snap) = sc_hwmon::telemetry::read_snapshot(hwmon_root) else {
         return Vec::new();
     };
@@ -352,7 +373,18 @@ fn discover_tach_only_fans_in(
             name = format!("{}_{}", name, fan.index);
             seen_names.insert(name.clone());
         }
-        out.push((name, fan.path));
+        let runtime_status = sc_hwmon::is_gpu_chip(&fan.chip)
+            .then(|| {
+                fan.path
+                    .parent()
+                    .map(|p| p.join("device/power/runtime_status"))
+            })
+            .flatten();
+        out.push(TachOnlyFan {
+            name,
+            rpm_path: fan.path,
+            runtime_status,
+        });
     }
     out
 }
@@ -531,7 +563,35 @@ mod tests {
         let known = std::collections::HashSet::new();
         let found = discover_tach_only_fans_in(dir.path(), &known);
         assert_eq!(found.len(), 2);
-        assert!(found.iter().any(|(n, _)| n == "asusec_cpu_opt"));
-        assert!(found.iter().any(|(n, _)| n == "asusec_w_pump"));
+        assert!(found.iter().any(|f| f.name == "asusec_cpu_opt"));
+        assert!(found.iter().any(|f| f.name == "asusec_w_pump"));
+    }
+
+    #[test]
+    fn sample_pwm_fan_skips_suspended_gpu_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let hw = dir.path().join("hwmon0");
+        let power_dir = hw.join("device/power");
+        fs::create_dir_all(&power_dir).unwrap();
+        fs::write(hw.join("pwm1"), "120\n").unwrap();
+        fs::write(hw.join("fan1_input"), "1400\n").unwrap();
+        fs::write(hw.join("pwm1_enable"), "2\n").unwrap();
+        let runtime_status = power_dir.join("runtime_status");
+        fs::write(&runtime_status, "suspended\n").unwrap();
+
+        let fan = ReadOnlyFan {
+            name: "gpu_fan".into(),
+            pwm_path: hw.join("pwm1"),
+            rpm_path: hw.join("fan1_input"),
+            enable_path: hw.join("pwm1_enable"),
+            runtime_status: Some(runtime_status.clone()),
+        };
+        assert!(sample_pwm_fan(&fan).is_none());
+
+        fs::write(&runtime_status, "active\n").unwrap();
+        let active = sample_pwm_fan(&fan).expect("active GPU fan should be sampled");
+        assert_eq!(active.pwm, Some(120));
+        assert_eq!(active.rpm, Some(1400));
+        assert_eq!(active.enable, Some(2));
     }
 }
