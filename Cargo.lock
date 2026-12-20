@@ -1660,6 +1660,7 @@ dependencies = [
  "libc",
  "nvml-wrapper",
  "sc-core",
+ "sc-detect",
  "sc-hwmon",
  "sd-notify",
  "serde",

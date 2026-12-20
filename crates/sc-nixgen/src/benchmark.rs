@@ -6,7 +6,10 @@ use sc_core::config::{
     AirflowDirection, Config, CurvePoint, DerivativeConfig, FanConfig, FanPosition, FanTopology,
     SensorConfig,
 };
-use sc_core::ipc::{CouplingEntry, LoadProfile, TuningResponse};
+use sc_core::ipc::{
+    CouplingEntry, FanRpmProfile, LoadProfile, PowerCouplingEntry, PwmRpmPoint, SensorBaseline,
+    SpeedSweepPoint, SpeedSweepResult, StepResponseEntry, TuningResponse,
+};
 use sc_detect::DetectionResult;
 use sc_hwmon::fan::{Fan, FanControlGuard};
 use sc_hwmon::sensor::Sensor;
@@ -348,6 +351,8 @@ pub fn prepare_from_detect(result: &DetectionResult, topo: &Topology) -> Result<
                         &ds.hwmon_chip,
                         &ds.hwmon_path,
                     ),
+                    smoothing_tau_s: 0.0,
+                    emergency_temp_c: None,
                 });
             }
             Err(e) => eprintln!("skipping sensor '{}': {}", ds.auto_name, e),
@@ -402,6 +407,10 @@ pub fn prepare_from_detect(result: &DetectionResult, topo: &Topology) -> Result<
                     },
                     sensors: sensor_names.clone(),
                     curve: default_curve(),
+                    spin_up_dwell_s: 0.0,
+                    max_pwm_step_per_sec: 0.0,
+                    min_start_pwm: None,
+                    min_running_pwm: None,
                 });
             }
             Err(e) => eprintln!("skipping fan '{}': {}", df.auto_name, e),
@@ -416,6 +425,7 @@ pub fn prepare_from_detect(result: &DetectionResult, topo: &Topology) -> Result<
         hysteresis: 0,
         poll_interval_ms: 2000,
         derivative: DerivativeConfig {
+            enabled: true,
             window_size: 10,
             boost_threshold: 2.0,
             decay_rate: 0.5,
@@ -477,19 +487,29 @@ fn default_curve() -> Vec<CurvePoint> {
 /// sensor and declares it settled once `|slope| + t·SE(slope)` is below
 /// `SETTLE_MAX_DRIFT_C_PER_MIN`, i.e. a drift is statistically excluded
 /// rather than merely unobserved in short-horizon noise.
-fn wait_for_settle(sensors: &[Sensor], watch: &[bool], interrupt: &InterruptGuard) -> Result<()> {
+fn wait_for_settle(
+    sensors: &[Sensor],
+    watch: &[bool],
+    interrupt: &InterruptGuard,
+) -> Result<Vec<Vec<(f64, f64)>>> {
     let start = std::time::Instant::now();
     let mut history: Vec<std::collections::VecDeque<(f64, f64)>> =
         vec![std::collections::VecDeque::with_capacity(SETTLE_WINDOW); sensors.len()];
+    let mut full_trace: Vec<Vec<(f64, f64)>> = vec![Vec::new(); sensors.len()];
 
     loop {
         interrupt.check()?;
         let elapsed = start.elapsed().as_secs_f64();
-        for (h, temp) in history.iter_mut().zip(read_temperatures(sensors)?) {
+        for ((h, trace), temp) in history
+            .iter_mut()
+            .zip(full_trace.iter_mut())
+            .zip(read_temperatures(sensors)?)
+        {
             if h.len() == SETTLE_WINDOW {
                 h.pop_front();
             }
             h.push_back((elapsed, temp));
+            trace.push((elapsed, temp));
         }
 
         if elapsed >= SETTLE_MIN_SECS
@@ -499,11 +519,11 @@ fn wait_for_settle(sensors: &[Sensor], watch: &[bool], interrupt: &InterruptGuar
                 .filter(|(_, w)| **w)
                 .all(|(h, _)| drift_upper_bound(h) < SETTLE_MAX_DRIFT_C_PER_MIN / 60.0)
         {
-            return Ok(());
+            return Ok(full_trace);
         }
         if elapsed >= SETTLE_MAX_SECS {
             eprint!("(still drifting after {:.0}s) ", SETTLE_MAX_SECS);
-            return Ok(());
+            return Ok(full_trace);
         }
 
         interrupt.sleep(Duration::from_millis(POLL_MS))?;
@@ -628,6 +648,20 @@ struct Run {
     power_w: Vec<Option<f64>>,
 }
 
+/// Settled single-unit fan step captured for open-loop time-constant fitting.
+struct TransitionTrace {
+    /// Index into `PhaseMeasurement::units` for the single flipped sweep unit.
+    unit_bit: usize,
+    /// Applied PWM change (`new_pwm - prev_pwm`).
+    delta_pwm: f64,
+    /// Settled pre-step mean temperature per sensor.
+    prev_temps: Vec<f64>,
+    /// Settled post-step mean temperature per sensor.
+    post_temps: Vec<f64>,
+    /// Full `(elapsed_s, temp_c)` settle trace per sensor.
+    trajectories: Vec<Vec<(f64, f64)>>,
+}
+
 /// Factorial measurements for one heat source.
 struct PhaseMeasurement {
     /// Heat-source prefix ("cpu"/"gpu"); also selects the target sensors.
@@ -635,6 +669,8 @@ struct PhaseMeasurement {
     /// Indices into the classified fans, one per sweep unit (bit order).
     units: Vec<usize>,
     runs: Vec<Run>,
+    transitions: Vec<TransitionTrace>,
+    speed_sweep: Option<SpeedSweepResult>,
 }
 
 /// Two-level full factorial over `k` units, as a Gray-code pass starting at
@@ -751,6 +787,29 @@ pub fn run_benchmark(
     // Run masks are u32 bitsets.
     anyhow::ensure!(units.len() < 32, "at most 31 sweep units are supported");
 
+    // ── Phase 0: Fan PWM -> RPM characterization ────────────────────────────
+
+    eprintln!("\n=== Fan PWM -> RPM characterization ===");
+    let fan_curves = characterize_fans(fans, &controllable, &interrupt)?;
+    for cf in &mut classified {
+        if let Some(profile) = fan_curves.iter().find(|p| p.fan == cf.name) {
+            cf.floor_pwm = match cf.role {
+                FanRole::DirectCooler => profile
+                    .min_running_pwm
+                    .or(profile.start_pwm)
+                    .unwrap_or(cf.floor_pwm)
+                    .max(20),
+                FanRole::CaseRepresentative | FanRole::CaseFollower { .. } => {
+                    if profile.supports_zero_rpm {
+                        0
+                    } else {
+                        profile.min_running_pwm.unwrap_or(cf.floor_pwm)
+                    }
+                }
+            };
+        }
+    }
+
     let has_cpu_sensors = sensor_names.iter().any(|s| s.starts_with("cpu"));
     let has_gpu_sensors = sensor_names.iter().any(|s| s.starts_with("gpu"));
     let n_phases = has_cpu_sensors as u64 + has_gpu_sensors as u64;
@@ -760,10 +819,10 @@ pub fn run_benchmark(
         2 + 3 * units.len() as u64
     };
     let est = |settle: f64| {
-        30 + n_phases * (STRESS_WARMUP_SECS + runs * (settle as u64 + STRESS_SAMPLE_SECS))
+        90 + n_phases * (STRESS_WARMUP_SECS + (runs + 6) * (settle as u64 + STRESS_SAMPLE_SECS))
     };
     eprintln!(
-        "Stress benchmark: {} sweep unit(s), {} runs per phase, {} phase(s), ~{}-{} minutes",
+        "Stress benchmark: {} sweep unit(s), {} factorial runs + knee sweep per phase, {} phase(s), ~{}-{} minutes",
         units.len(),
         runs,
         n_phases,
@@ -771,9 +830,10 @@ pub fn run_benchmark(
         est(SETTLE_MAX_SECS) / 60 + 1
     );
 
-    // ── Idle baseline ───────────────────────────────────────────────────────
+    // ── Idle baselines (cooled + quiet, gated on <15% CPU busy) ────────────
 
     eprintln!("\n=== Idle baseline (all fans max) ===");
+    wait_for_low_cpu_load(15.0, 30, &interrupt)?;
     for (fan, &is_ctrl) in fans.iter_mut().zip(controllable.iter()) {
         if is_ctrl {
             write_pwm_safe(fan, 255)?;
@@ -784,6 +844,20 @@ pub fn run_benchmark(
     eprintln!("Baseline temperatures (full cooling):");
     for (i, name) in sensor_names.iter().enumerate() {
         eprintln!("  {} = {:.1}°C", name, baseline[i]);
+    }
+
+    eprintln!("\n=== Quiet idle baseline (all fans at floor) ===");
+    wait_for_low_cpu_load(15.0, 30, &interrupt)?;
+    for (cf, idx) in classified.iter().zip(&fan_idx) {
+        if let Some(i) = idx {
+            write_pwm_safe(&mut fans[*i], cf.floor_pwm)?;
+        }
+    }
+    wait_for_settle(sensors, &vec![true; sensors.len()], &interrupt)?;
+    let quiet_baseline = sample_temps(sensors, 3, &interrupt)?;
+    eprintln!("Baseline temperatures (quiet floor):");
+    for (i, name) in sensor_names.iter().enumerate() {
+        eprintln!("  {} = {:.1}°C", name, quiet_baseline[i]);
     }
 
     // ── Stress phases ───────────────────────────────────────────────────────
@@ -812,7 +886,7 @@ pub fn run_benchmark(
 
     if has_gpu_sensors {
         eprintln!("\n=== GPU Stress Phase ===");
-        // One meter per GPU, so no GPU can throttle unobserved.
+        // One meter per discrete GPU (falling back to all GPUs on iGPU-only hosts).
         let mut gpu_dirs: Vec<&std::path::Path> = Vec::new();
         for (sensor, name) in sensors.iter().zip(sensor_names) {
             if let Some(dir) = sensor.hwmon_dir().filter(|_| name.starts_with("gpu")) {
@@ -821,6 +895,7 @@ pub fn run_benchmark(
                 }
             }
         }
+        let gpu_dirs = prefer_discrete_gpu_hwmon_dirs(gpu_dirs);
         // A GPU without a meter keeps its slot (`None`), so a partially
         // metered set counts as incomplete evidence rather than silently
         // ignoring the unmetered GPU.
@@ -835,10 +910,19 @@ pub fn run_benchmark(
         )?);
     }
 
-    let tuning = compute_tuning(&measurements, &classified, sensor_names);
+    let tuning = compute_tuning_full(
+        &measurements,
+        &classified,
+        sensor_names,
+        fan_curves,
+        Some(&baseline),
+        Some(&quiet_baseline),
+    );
     eprintln!(
-        "\nBenchmark complete. {} coupling entries.",
-        tuning.coupling_matrix.len()
+        "\nBenchmark complete. {} coupling entries, {} power couplings, {} step responses.",
+        tuning.coupling_matrix.len(),
+        tuning.power_couplings.len(),
+        tuning.step_responses.len(),
     );
     for profile in &tuning.load_profiles {
         eprintln!(
@@ -849,6 +933,12 @@ pub fn run_benchmark(
             } else {
                 profile.needed_fans.join(", ")
             }
+        );
+    }
+    for sweep in &tuning.speed_sweeps {
+        eprintln!(
+            "  {} knee PWM: strict={:?}, quiet={:?}",
+            sweep.load, sweep.knee_pwm, sweep.quiet_knee_pwm
         );
     }
     let uncontrollable = fans
@@ -920,6 +1010,8 @@ where
         .map(|n| n.starts_with(load))
         .collect();
     let start = std::time::Instant::now();
+    let mut transitions: Vec<TransitionTrace> = Vec::new();
+    let mut last_run: Option<(u32, Vec<u8>, Vec<f64>)> = None;
     let mut measure = |mask: u32| -> Result<Run> {
         hw.interrupt.check()?;
         let pwms = set_units(fans, hw, mask)?;
@@ -932,7 +1024,7 @@ where
             .collect();
         eprint!("    max=[{}] ... ", at_max.join(","));
 
-        wait_for_settle(hw.sensors, &watch, hw.interrupt)?;
+        let trajectories = wait_for_settle(hw.sensors, &watch, hw.interrupt)?;
         let t = start.elapsed().as_secs_f64() + STRESS_SAMPLE_SECS as f64 / 2.0;
         let power_start: Vec<_> = meters
             .iter()
@@ -944,6 +1036,24 @@ where
             .zip(power_start)
             .map(|(m, s)| m.as_ref().zip(s).and_then(|(m, s)| m.end(s)))
             .collect();
+
+        if let Some((prev_mask, prev_pwms, prev_temps)) = last_run.as_ref() {
+            let diff = prev_mask ^ mask;
+            if diff.count_ones() == 1 {
+                let unit_bit = diff.trailing_zeros() as usize;
+                let delta_pwm = f64::from(pwms[unit_bit]) - f64::from(prev_pwms[unit_bit]);
+                if delta_pwm.abs() >= 1.0 {
+                    transitions.push(TransitionTrace {
+                        unit_bit,
+                        delta_pwm,
+                        prev_temps: prev_temps.clone(),
+                        post_temps: temps.clone(),
+                        trajectories,
+                    });
+                }
+            }
+        }
+        last_run = Some((mask, pwms.clone(), temps.clone()));
 
         let mut line: Vec<String> = hw
             .sensor_names
@@ -985,16 +1095,498 @@ where
         })?;
     }
 
+    let mut measurement = PhaseMeasurement {
+        load: load.to_string(),
+        units: hw.units.to_vec(),
+        runs,
+        transitions,
+        speed_sweep: None,
+    };
+
+    // Run intermediate PWM diminishing-returns sweep while stress is still warm.
+    let profile = select_load_profile(&measurement, hw.classified, hw.sensor_names);
+    if !profile.needed_fans.is_empty() {
+        let noise_sd = phase_sensor_noise_sds(&measurement, hw.sensor_names)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(load))
+            .map(|(_, sd)| sd)
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "  === {} intermediate PWM knee sweep (fans: {}) ===",
+            load,
+            profile.needed_fans.join(", ")
+        );
+        measurement.speed_sweep = Some(run_speed_sweep(
+            fans,
+            hw,
+            load,
+            &profile.needed_fans,
+            &watch,
+            &meters,
+            noise_sd,
+        )?);
+    }
+
     stress.stop().context("failed to stop stress workload")?;
     eprintln!("  Cooling down...");
     set_units(fans, hw, full)?;
     hw.interrupt.sleep(Duration::from_secs(10))?;
 
-    Ok(PhaseMeasurement {
-        load: load.to_string(),
-        units: hw.units.to_vec(),
-        runs,
+    Ok(measurement)
+}
+
+/// Sweep every controllable fan in parallel across `[0, 20, ..., 255]` to measure
+/// real `PWM -> RPM` behavior, zero-RPM capability, `start_pwm`, and `min_running_pwm`.
+fn characterize_fans(
+    fans: &mut [Fan],
+    controllable: &[bool],
+    interrupt: &InterruptGuard,
+) -> Result<Vec<FanRpmProfile>> {
+    const LEVELS: [u8; 11] = [0, 20, 35, 50, 65, 80, 100, 128, 160, 200, 255];
+    let mut points: Vec<Vec<PwmRpmPoint>> = vec![Vec::new(); fans.len()];
+
+    for &pwm in &LEVELS {
+        interrupt.check()?;
+        let mut applied = vec![pwm; fans.len()];
+        for ((fan, &ok), slot) in fans.iter_mut().zip(controllable).zip(applied.iter_mut()) {
+            if ok {
+                *slot = write_pwm_safe(fan, pwm)?;
+            }
+        }
+        interrupt.sleep(Duration::from_secs(3))?;
+        for ((fan, &ok), (pts, &actual_pwm)) in fans
+            .iter()
+            .zip(controllable)
+            .zip(points.iter_mut().zip(&applied))
+        {
+            if !ok {
+                continue;
+            }
+            let rpm = fan.read_rpm().unwrap_or(0);
+            if pts.last().is_none_or(|p| p.pwm != actual_pwm) {
+                pts.push(PwmRpmPoint {
+                    pwm: actual_pwm,
+                    rpm,
+                });
+            }
+        }
+    }
+
+    // Build initial profiles and probe `min_running_pwm` via a brief step-down
+    // for fans that needed `start_pwm > 20` to start from 0 RPM.
+    let mut profiles = Vec::new();
+    for ((fan, &ok), pts) in fans.iter_mut().zip(controllable).zip(points) {
+        if !ok {
+            continue;
+        }
+        let max_rpm = pts.iter().map(|p| p.rpm).max().unwrap_or(0);
+        let supports_zero_rpm = pts.first().is_some_and(|p| p.pwm == 0 && p.rpm == 0);
+        let start_pwm = if supports_zero_rpm {
+            pts.iter().find(|p| p.pwm > 0 && p.rpm > 0).map(|p| p.pwm)
+        } else {
+            None
+        };
+
+        let mut min_running_pwm = if max_rpm == 0 {
+            None
+        } else if !supports_zero_rpm {
+            pts.iter().find(|p| p.rpm > 0).map(|p| p.pwm.max(1))
+        } else {
+            start_pwm
+        };
+
+        if let Some(start) = start_pwm.filter(|&s| s > 20) {
+            // Spin up cleanly, then step down 4 steps of 5 PWM (down to 10).
+            write_pwm_safe(fan, start.max(60))?;
+            interrupt.sleep(Duration::from_secs(2))?;
+            let mut lowest = start;
+            let mut probe = start.saturating_sub(5);
+            for _ in 0..4 {
+                if probe < 10 {
+                    break;
+                }
+                interrupt.check()?;
+                let applied = write_pwm_safe(fan, probe)?;
+                interrupt.sleep(Duration::from_secs(2))?;
+                if fan.read_rpm().unwrap_or(0) > 0 {
+                    lowest = applied;
+                    probe = probe.saturating_sub(5);
+                } else {
+                    break;
+                }
+            }
+            min_running_pwm = Some(lowest);
+        }
+
+        eprintln!(
+            "  {:<10} max={} RPM  zero_rpm={}  start={:?}  min_run={:?}",
+            fan.name, max_rpm, supports_zero_rpm, start_pwm, min_running_pwm
+        );
+        profiles.push(FanRpmProfile {
+            fan: fan.name.clone(),
+            start_pwm,
+            min_running_pwm,
+            supports_zero_rpm,
+            max_rpm,
+            points: pts,
+        });
+    }
+
+    Ok(profiles)
+}
+
+/// Gate idle baseline measurements on aggregate CPU busy < `max_busy_pct` (up to `timeout_secs`).
+fn wait_for_low_cpu_load(
+    max_busy_pct: f64,
+    timeout_secs: u64,
+    interrupt: &InterruptGuard,
+) -> Result<()> {
+    let Some(mut prev) = read_proc_stat() else {
+        return Ok(());
+    };
+    let start = std::time::Instant::now();
+    loop {
+        interrupt.sleep(Duration::from_secs(2))?;
+        let Some(cur) = read_proc_stat() else {
+            return Ok(());
+        };
+        let busy = cpu_busy_pct(prev, cur).unwrap_or(0.0);
+        prev = cur;
+        if busy < max_busy_pct {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(timeout_secs) {
+            eprintln!(
+                "  warning: CPU still {:.1}% busy after {}s; measuring idle baseline anyway",
+                busy, timeout_secs
+            );
+            return Ok(());
+        }
+    }
+}
+
+fn read_proc_stat() -> Option<(u64, u64)> {
+    let content = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = content.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+    let total: u64 = vals.iter().sum();
+    Some((total.saturating_sub(idle), total))
+}
+
+fn cpu_busy_pct(prev: (u64, u64), cur: (u64, u64)) -> Option<f64> {
+    let dt = cur.1.saturating_sub(prev.1);
+    let db = cur.0.saturating_sub(prev.0);
+    (dt > 0).then(|| (100.0 * db as f64 / dt as f64).clamp(0.0, 100.0))
+}
+
+/// Prefer discrete GPU hwmon directories when multiple GPUs are present
+/// (e.g. Ryzen 9950X3D iGPU + discrete RX 7900 XTX).
+fn prefer_discrete_gpu_hwmon_dirs<'a>(dirs: Vec<&'a std::path::Path>) -> Vec<&'a std::path::Path> {
+    if dirs.len() <= 1 {
+        return dirs;
+    }
+    const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+    let discrete: Vec<&'a std::path::Path> = dirs
+        .iter()
+        .copied()
+        .filter(|dir| {
+            dir.join("temp2_input").exists()
+                || std::fs::read_to_string(dir.join("device/mem_info_vram_total"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .is_some_and(|b| b > TWO_GIB)
+        })
+        .collect();
+    if discrete.is_empty() {
+        dirs
+    } else {
+        discrete
+    }
+}
+
+/// Sample mean CPU frequency across online cores in MHz.
+fn read_mean_cpu_freq_mhz() -> Option<f64> {
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut sum_khz = 0.0f64;
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with("cpu") || !s[3..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let freq_path = entry.path().join("cpufreq/scaling_cur_freq");
+        if let Ok(raw) = std::fs::read_to_string(freq_path) {
+            if let Ok(khz) = raw.trim().parse::<f64>() {
+                if khz > 0.0 {
+                    sum_khz += khz;
+                    count += 1;
+                }
+            }
+        }
+    }
+    (count > 0).then(|| sum_khz / count as f64 / 1000.0)
+}
+
+/// Sweep the load's `needed_fans` downward from 255 PWM toward their floor
+/// while holding unneeded fans at their floor, stopping early on thermal or
+/// severe throttling margins.
+fn run_speed_sweep(
+    fans: &mut [Fan],
+    hw: &Hardware,
+    load: &str,
+    needed_fans: &[String],
+    watch: &[bool],
+    meters: &[Option<PowerMeter>],
+    noise_sd: f64,
+) -> Result<SpeedSweepResult> {
+    // Hold all unneeded fans at their floor.
+    for (cf, idx) in hw.classified.iter().zip(hw.fan_idx) {
+        if !needed_fans.contains(&cf.name) {
+            if let Some(i) = idx {
+                write_pwm_safe(&mut fans[*i], cf.floor_pwm)?;
+            }
+        }
+    }
+
+    let max_needed_floor = hw
+        .classified
+        .iter()
+        .filter(|cf| needed_fans.contains(&cf.name))
+        .map(|cf| cf.floor_pwm)
+        .max()
+        .unwrap_or(30);
+
+    let mut levels: Vec<u8> = [255u8, 195, 155, 120, 90, 60, max_needed_floor]
+        .into_iter()
+        .filter(|&p| p >= max_needed_floor)
+        .collect();
+    levels.sort_unstable_by(|a, b| b.cmp(a));
+    levels.dedup();
+
+    let mut points = Vec::new();
+    let mut baseline_power: Option<f64> = None;
+    let mut baseline_freq: Option<f64> = None;
+
+    for &pwm in &levels {
+        hw.interrupt.check()?;
+        let mut applied_pwm = pwm;
+        for (cf, idx) in hw.classified.iter().zip(hw.fan_idx) {
+            if needed_fans.contains(&cf.name) {
+                if let Some(i) = idx {
+                    applied_pwm = write_pwm_safe(&mut fans[*i], pwm)?;
+                }
+            }
+        }
+        eprint!("    sweep pwm={applied_pwm:>3} ... ");
+        wait_for_settle(hw.sensors, watch, hw.interrupt)?;
+
+        let power_start: Vec<_> = meters
+            .iter()
+            .map(|m| m.as_ref().and_then(PowerMeter::begin))
+            .collect();
+        let temps = sample_temps(hw.sensors, STRESS_SAMPLE_SECS, hw.interrupt)?;
+        let power_vals: Vec<Option<f64>> = meters
+            .iter()
+            .zip(power_start)
+            .map(|(m, s)| m.as_ref().zip(s).and_then(|(m, s)| m.end(s)))
+            .collect();
+        let total_power_w = if !meters.is_empty() && power_vals.iter().all(Option::is_some) {
+            Some(power_vals.iter().flatten().sum::<f64>())
+        } else {
+            None
+        };
+        let mean_freq_mhz = if load == "cpu" {
+            read_mean_cpu_freq_mhz()
+        } else {
+            None
+        };
+
+        let fan_rpms: Vec<u32> = needed_fans
+            .iter()
+            .map(|name| {
+                hw.classified
+                    .iter()
+                    .zip(hw.fan_idx)
+                    .find(|(cf, _)| cf.name == *name)
+                    .and_then(|(_, idx)| *idx)
+                    .and_then(|i| fans[i].read_rpm().ok())
+                    .unwrap_or(0)
+            })
+            .collect();
+
+        let mut temps_c = std::collections::BTreeMap::new();
+        for (name, &t) in hw.sensor_names.iter().zip(&temps) {
+            if name.starts_with(load) {
+                temps_c.insert(name.clone(), t);
+            }
+        }
+
+        let mut summary: Vec<String> = temps_c
+            .iter()
+            .map(|(n, t)| format!("{n}={t:.1}°C"))
+            .collect();
+        if let Some(w) = total_power_w {
+            summary.push(format!("{w:.0} W"));
+        }
+        if let Some(mhz) = mean_freq_mhz {
+            summary.push(format!("{mhz:.0} MHz"));
+        }
+        eprintln!("{}", summary.join(", "));
+
+        if pwm == 255 {
+            baseline_power = total_power_w;
+            baseline_freq = mean_freq_mhz;
+        }
+
+        let over_temp = temps_c.iter().any(|(name, &t)| {
+            let ceiling = if name.starts_with("cpu") {
+                98.0
+            } else if name.contains("junction") {
+                112.0
+            } else {
+                102.0
+            };
+            t >= ceiling
+        });
+        let severe_power_drop = baseline_power
+            .zip(total_power_w)
+            .is_some_and(|(base, cur)| base > 0.0 && (base - cur) / base > 0.25);
+        let severe_freq_drop = baseline_freq
+            .zip(mean_freq_mhz)
+            .is_some_and(|(base, cur)| base > 0.0 && (base - cur) / base > 0.15);
+
+        points.push(SpeedSweepPoint {
+            pwm: applied_pwm,
+            fan_rpms,
+            temps_c,
+            power_w: total_power_w,
+            mean_freq_mhz,
+        });
+
+        if pwm < 255 && (over_temp || severe_power_drop || severe_freq_drop) {
+            eprintln!(
+                "    stopping downward sweep early (over_temp={over_temp}, power_drop={severe_power_drop}, freq_drop={severe_freq_drop})"
+            );
+            break;
+        }
+    }
+
+    points.reverse();
+    let (knee_pwm, quiet_knee_pwm) = select_speed_sweep_knees(&points, noise_sd);
+    Ok(SpeedSweepResult {
+        load: load.to_owned(),
+        fans: needed_fans.to_vec(),
+        points,
+        knee_pwm,
+        quiet_knee_pwm,
     })
+}
+
+/// Select `(strict_knee_pwm, quiet_knee_pwm)` from ascending PWM sweep points.
+///
+/// When the 255-PWM reference is already Tjmax-clamped (`temp_255 >= t_throttle - 1.5`),
+/// temperature differences are trivially small all the way to floor; require
+/// measured `power_w` (`3%`/`6%`) or `mean_freq_mhz` (`2%`/`4%`), failing closed
+/// (`None`) if neither is present.
+fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Option<u8>, Option<u8>) {
+    let Some(ref_pt) = points.iter().max_by_key(|p| p.pwm) else {
+        return (None, None);
+    };
+    if ref_pt.temps_c.is_empty() {
+        return (None, None);
+    }
+
+    let clamped = ref_pt
+        .temps_c
+        .iter()
+        .any(|(sensor, &t)| t >= sensor_throttle_c(sensor) - 1.5);
+
+    let strict_temp_tol = 1.5_f64.max(2.0 * noise_sd);
+    let select = |temp_tol: f64, power_tol: f64, freq_tol: f64, quiet_mode: bool| -> Option<u8> {
+        points
+            .iter()
+            .filter(|pt| {
+                if clamped {
+                    match (ref_pt.power_w, pt.power_w) {
+                        (Some(base), Some(cur)) if base > 0.0 => (base - cur) / base <= power_tol,
+                        _ => match (ref_pt.mean_freq_mhz, pt.mean_freq_mhz) {
+                            (Some(base), Some(cur)) if base > 0.0 => {
+                                (base - cur) / base <= freq_tol
+                            }
+                            _ => false, // Fail closed on Tjmax-clamped load without power or clock proof.
+                        },
+                    }
+                } else {
+                    let temps_ok = ref_pt.temps_c.iter().all(|(sensor, &ref_t)| {
+                        let Some(&cur_t) = pt.temps_c.get(sensor) else {
+                            return false;
+                        };
+                        let within_tol = cur_t - ref_t <= temp_tol;
+                        let below_throttle =
+                            !quiet_mode || cur_t <= sensor_throttle_c(sensor) - 3.0;
+                        within_tol && below_throttle
+                    });
+                    let power_ok = match (ref_pt.power_w, pt.power_w) {
+                        (Some(base), Some(cur)) if base > 0.0 => (base - cur) / base <= power_tol,
+                        _ => true,
+                    };
+                    temps_ok && power_ok
+                }
+            })
+            .map(|p| p.pwm)
+            .min()
+    };
+
+    let strict = select(strict_temp_tol, 0.03, 0.02, false);
+    let quiet = select(4.0, 0.06, 0.04, true);
+    (strict, quiet)
+}
+
+fn sensor_throttle_c(sensor_name: &str) -> f64 {
+    if sensor_name.starts_with("cpu") {
+        95.0
+    } else if sensor_name.starts_with("gpu") {
+        if sensor_name.contains("junction") {
+            110.0
+        } else {
+            100.0
+        }
+    } else {
+        90.0
+    }
+}
+
+fn phase_sensor_noise_sds(m: &PhaseMeasurement, sensor_names: &[String]) -> Vec<(String, f64)> {
+    let mut observed: Vec<u32> = m.runs.iter().map(|r| r.mask).collect();
+    observed.sort_unstable();
+    observed.dedup();
+    let mut out = Vec::new();
+    for (j, name) in sensor_names.iter().enumerate() {
+        let groups: Vec<Vec<(f64, f64)>> = observed
+            .iter()
+            .map(|&c| {
+                m.runs
+                    .iter()
+                    .filter(|r| r.mask == c)
+                    .map(|r| (r.t, r.temps[j]))
+                    .collect()
+            })
+            .collect();
+        let fit = CornerFit::new(&groups);
+        if fit.sd.is_finite() {
+            out.push((name.clone(), fit.sd));
+        }
+    }
+    out
 }
 
 /// Drive each unit, and its group followers, to full speed (bit set) or its
@@ -1282,17 +1874,46 @@ fn select_load_profile(
 /// the most precise estimate across phases is kept if significant at 95%.
 /// Negative beta = fan cools that sensor. Group followers inherit their
 /// representative's coupling.
+#[cfg(test)]
 fn compute_tuning(
     measurements: &[PhaseMeasurement],
     classified: &[ClassifiedFan],
     sensor_names: &[String],
 ) -> TuningResponse {
+    compute_tuning_full(
+        measurements,
+        classified,
+        sensor_names,
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
+fn compute_tuning_full(
+    measurements: &[PhaseMeasurement],
+    classified: &[ClassifiedFan],
+    sensor_names: &[String],
+    fan_curves: Vec<FanRpmProfile>,
+    cooled_idle: Option<&[f64]>,
+    quiet_idle: Option<&[f64]>,
+) -> TuningResponse {
     // (fan, sensor) -> (beta, se(beta), r², dof); beta and se in °C per +10 PWM.
     type Estimate = (f64, f64, f64, usize);
     let mut best_coupling: std::collections::BTreeMap<(String, String), Estimate> =
         std::collections::BTreeMap::new();
+    let mut power_couplings: Vec<PowerCouplingEntry> = Vec::new();
+    let mut max_noise_sd: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
 
     for m in measurements {
+        for (name, sd) in phase_sensor_noise_sds(m, sensor_names) {
+            max_noise_sd
+                .entry(name)
+                .and_modify(|prev| *prev = prev.max(sd))
+                .or_insert(sd);
+        }
+
         let x: Vec<Vec<f64>> = m
             .runs
             .iter()
@@ -1323,6 +1944,35 @@ fn compute_tuning(
                 }
             }
         }
+
+        // Fit power coupling (W per +10 PWM) across metered runs.
+        let total_powers: Option<Vec<f64>> = m
+            .runs
+            .iter()
+            .map(|r| {
+                (!r.power_w.is_empty() && r.power_w.iter().all(Option::is_some))
+                    .then(|| r.power_w.iter().flatten().sum::<f64>())
+            })
+            .collect();
+        if let Some(y_pow) = total_powers {
+            if let Some(fit) = ols(&x, &y_pow) {
+                for (bit, &unit) in m.units.iter().enumerate() {
+                    let w_per_10 = fit.coef[1 + bit] * 10.0;
+                    let se = fit.se[1 + bit] * 10.0;
+                    if se.is_finite()
+                        && w_per_10 != 0.0
+                        && w_per_10.abs() > t_critical_95(fit.dof) * se
+                    {
+                        power_couplings.push(PowerCouplingEntry {
+                            fan: classified[unit].name.clone(),
+                            load: m.load.clone(),
+                            watts_per_10_pwm: w_per_10,
+                            r_squared: fit.r_squared,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // Test significance only on the selected (most precise) estimate.
@@ -1337,7 +1987,12 @@ fn compute_tuning(
         })
         .collect();
 
-    // Propagate to group followers
+    // Fit open-loop step response time constants (tau_secs) using settled pre/post
+    // means and a 3-sample rolling median over single-unit transition traces.
+    let mut step_responses =
+        fit_step_responses(measurements, classified, sensor_names, &max_noise_sd);
+
+    // Propagate couplings, power couplings, and step responses to group followers.
     for cf in classified {
         if let FanRole::CaseFollower { ref representative } = cf.role {
             let rep_entries: Vec<CouplingEntry> = coupling_matrix
@@ -1349,21 +2004,153 @@ fn compute_tuning(
                 })
                 .collect();
             coupling_matrix.extend(rep_entries);
+
+            let rep_power: Vec<PowerCouplingEntry> = power_couplings
+                .iter()
+                .filter(|e| e.fan == *representative)
+                .map(|e| PowerCouplingEntry {
+                    fan: cf.name.clone(),
+                    ..e.clone()
+                })
+                .collect();
+            power_couplings.extend(rep_power);
+
+            let rep_steps: Vec<StepResponseEntry> = step_responses
+                .iter()
+                .filter(|e| e.fan == *representative)
+                .map(|e| StepResponseEntry {
+                    fan: cf.name.clone(),
+                    ..e.clone()
+                })
+                .collect();
+            step_responses.extend(rep_steps);
         }
     }
 
+    let idle_baselines: Vec<SensorBaseline> = sensor_names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let cooled = cooled_idle.and_then(|b| b.get(i).copied());
+            let quiet = quiet_idle.and_then(|b| b.get(i).copied());
+            let noise = max_noise_sd.get(name).copied();
+            if cooled.is_none() && quiet.is_none() && noise.is_none() {
+                return None;
+            }
+            Some(SensorBaseline {
+                sensor: name.clone(),
+                cooled_idle_c: cooled.unwrap_or(0.0),
+                quiet_idle_c: quiet,
+                residual_noise_c: noise,
+            })
+        })
+        .collect();
+
+    let speed_sweeps: Vec<SpeedSweepResult> = measurements
+        .iter()
+        .filter_map(|m| m.speed_sweep.clone())
+        .collect();
+
     TuningResponse {
         coupling_matrix,
-        // A steady-state sweep identifies static gains only; time constants
-        // come from the daemon's online step-response fitter.
-        step_responses: Vec::new(),
+        step_responses,
         cross_correlations: Vec::new(),
         thermal_integrals: Vec::new(),
         load_profiles: measurements
             .iter()
             .map(|m| select_load_profile(m, classified, sensor_names))
             .collect(),
+        fan_curves,
+        idle_baselines,
+        power_couplings,
+        speed_sweeps,
     }
+}
+
+fn fit_step_responses(
+    measurements: &[PhaseMeasurement],
+    classified: &[ClassifiedFan],
+    sensor_names: &[String],
+    noise_sds: &std::collections::BTreeMap<String, f64>,
+) -> Vec<StepResponseEntry> {
+    // (fan, sensor) -> (sum_gain_k, sum_tau_s, count)
+    let mut acc: std::collections::BTreeMap<(String, String), (f64, f64, usize)> =
+        std::collections::BTreeMap::new();
+
+    for m in measurements {
+        for tr in &m.transitions {
+            let Some(&unit_idx) = m.units.get(tr.unit_bit) else {
+                continue;
+            };
+            let fan_name = &classified[unit_idx].name;
+            for (s_idx, sensor_name) in sensor_names.iter().enumerate() {
+                let Some(&t_start) = tr.prev_temps.get(s_idx) else {
+                    continue;
+                };
+                let Some(&t_end) = tr.post_temps.get(s_idx) else {
+                    continue;
+                };
+                let Some(traj) = tr.trajectories.get(s_idx) else {
+                    continue;
+                };
+                let noise_sd = noise_sds.get(sensor_name).copied().unwrap_or(0.0);
+                let Some(tau_s) = fit_single_step_tau(t_start, t_end, traj, noise_sd) else {
+                    continue;
+                };
+                let gain_k = (t_end - t_start) / tr.delta_pwm;
+                let entry = acc
+                    .entry((fan_name.clone(), sensor_name.clone()))
+                    .or_default();
+                entry.0 += gain_k;
+                entry.1 += tau_s;
+                entry.2 += 1;
+            }
+        }
+    }
+
+    acc.into_iter()
+        .map(|((fan, sensor), (sum_k, sum_tau, n))| {
+            let mean_tau = sum_tau / n as f64;
+            StepResponseEntry {
+                fan,
+                sensor,
+                gain_k: sum_k / n as f64,
+                tau_ticks: mean_tau / 2.0,
+                tau_secs: Some(mean_tau),
+                n_events: n,
+            }
+        })
+        .collect()
+}
+
+/// Fit 63.2% step-response time constant (seconds) using settled window means
+/// `t_start`/`t_end` and a 3-sample rolling median over the trajectory.
+fn fit_single_step_tau(
+    t_start: f64,
+    t_end: f64,
+    trajectory: &[(f64, f64)],
+    noise_sd: f64,
+) -> Option<f64> {
+    let delta = t_end - t_start;
+    let min_step = 2.0_f64.max(3.0 * noise_sd);
+    if delta.abs() < min_step || trajectory.len() < 3 {
+        return None;
+    }
+    let target = t_start + 0.632 * delta;
+    for w in trajectory.windows(3) {
+        let mut vals = [w[0].1, w[1].1, w[2].1];
+        vals.sort_by(f64::total_cmp);
+        let med = vals[1];
+        let crossed = if delta > 0.0 {
+            med >= target
+        } else {
+            med <= target
+        };
+        if crossed && w[1].0 > 0.0 {
+            return Some(w[1].0);
+        }
+    }
+    None
 }
 
 struct OlsFit {
@@ -1496,6 +2283,8 @@ mod stats_tests {
             load: load.into(),
             units: vec![0, 1],
             runs,
+            transitions: Vec::new(),
+            speed_sweep: None,
         }
     }
 
@@ -1662,6 +2451,8 @@ mod stats_tests {
             load: "cpu".into(),
             units: (0..units).collect(),
             runs,
+            transitions: Vec::new(),
+            speed_sweep: None,
         };
         let profile = select_load_profile(&m, &classified, &names);
         assert_eq!(profile.needed_fans, vec!["fan2"]);
@@ -1678,5 +2469,82 @@ mod stats_tests {
         let naive = t_critical_95(fit.dof) * fit.sd * (0.5f64 + 0.5).sqrt();
         assert!(fit.dof == 1 && fit.sd.is_finite());
         assert!(fit.tolerance(0, 1, 0.0) > naive * 1.01);
+    }
+
+    #[test]
+    fn tjmax_clamped_speed_sweep_fails_closed_without_power_or_freq() {
+        let pt = |pwm: u8, temp: f64, power_w: Option<f64>, freq: Option<f64>| SpeedSweepPoint {
+            pwm,
+            fan_rpms: vec![1000],
+            temps_c: std::collections::BTreeMap::from([("cpu".into(), temp)]),
+            power_w,
+            mean_freq_mhz: freq,
+        };
+        // Clamped at 95 C with neither power nor freq -> must fail closed (None).
+        let no_telemetry = vec![pt(60, 95.0, None, None), pt(255, 95.0, None, None)];
+        assert_eq!(select_speed_sweep_knees(&no_telemetry, 0.5), (None, None));
+
+        // Clamped at 95 C with power telemetry -> strict <= 3% drop, quiet <= 6% drop.
+        let with_power = vec![
+            pt(60, 95.0, Some(180.0), None),  // -10%
+            pt(120, 95.0, Some(190.0), None), // -5% (quiet ok)
+            pt(155, 95.0, Some(196.0), None), // -2% (strict ok)
+            pt(255, 95.0, Some(200.0), None),
+        ];
+        assert_eq!(
+            select_speed_sweep_knees(&with_power, 0.5),
+            (Some(155), Some(120))
+        );
+
+        // Clamped at 95 C without power, with clock telemetry -> strict <= 2%, quiet <= 4%.
+        let with_freq = vec![
+            pt(90, 95.0, None, Some(4850.0)),  // -3% (quiet ok)
+            pt(120, 95.0, None, Some(4920.0)), // -1.6% (strict ok)
+            pt(255, 95.0, None, Some(5000.0)),
+        ];
+        assert_eq!(
+            select_speed_sweep_knees(&with_freq, 0.5),
+            (Some(120), Some(90))
+        );
+    }
+
+    #[test]
+    fn step_response_tau_uses_rolling_median_and_noise_floor() {
+        // Exponential step from 70 C to 80 C with tau = 20 s, plus a single 1-sample glitch at t = 2 s.
+        let mut traj = Vec::new();
+        for i in 0..=80 {
+            let t = i as f64;
+            let mut temp = 70.0 + 10.0 * (1.0 - (-t / 20.0).exp());
+            if i == 2 {
+                temp = 85.0; // single outlier spike ignored by 3-sample median
+            }
+            traj.push((t, temp));
+        }
+        let tau = fit_single_step_tau(70.0, 80.0, &traj, 1.0).unwrap();
+        assert!((tau - 20.0).abs() <= 1.5, "expected ~20s, got {tau}");
+
+        // Step smaller than 3 * noise_sd is rejected.
+        assert_eq!(fit_single_step_tau(70.0, 74.0, &traj, 2.0), None);
+    }
+
+    #[test]
+    fn power_coupling_detects_watts_per_10_pwm() {
+        let names = vec!["cpu".to_string(), "board".to_string()];
+        let cpu = simulate(
+            "cpu",
+            |_, _| 94.0,
+            |cooler, _| if cooler { 200.0 } else { 155.0 },
+        );
+        let tuning = compute_tuning(&[cpu], &classified(), &names);
+        let entry = tuning
+            .power_couplings
+            .iter()
+            .find(|e| e.fan == "cpu_fan" && e.load == "cpu")
+            .expect("expected cpu_fan power coupling");
+        assert!(
+            entry.watts_per_10_pwm > 1.5,
+            "got {}",
+            entry.watts_per_10_pwm
+        );
     }
 }

@@ -1,7 +1,10 @@
 pub mod acoustics;
+pub mod analysis;
 pub mod asusd_config;
 pub mod config;
+pub mod control;
 pub mod firmware_curve;
 pub mod ipc;
 pub mod nvidia;
 pub mod quiet;
+pub mod trace;

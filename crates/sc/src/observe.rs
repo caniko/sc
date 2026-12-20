@@ -1,0 +1,480 @@
+//! Read-only desktop hwmon trace observer (`sc observe`).
+//!
+//! Records multi-sensor temperatures, PWM/RPM fan state, optional GPU/RAPL power,
+//! and host CPU utilization as versioned JSONL without touching fan control modes.
+
+use anyhow::{Context, Result};
+use clap::Args;
+use sc_core::trace::{
+    write_record, TraceFanMeta, TraceFanSample, TraceHeader, TraceRecord, TraceSample,
+    TraceSensorMeta, TRACE_SCHEMA_VERSION,
+};
+use sc_detect::{ChipClass, DetectionResult};
+use sc_hwmon::sensor::Sensor;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Args)]
+pub struct ObserveArgs {
+    /// Observation duration in seconds (Ctrl-C stops cleanly with partial trace)
+    #[arg(
+        long,
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(10..=86400)
+    )]
+    pub duration_seconds: u64,
+
+    /// Sampling interval in milliseconds
+    #[arg(
+        long,
+        default_value_t = 1000,
+        value_parser = clap::value_parser!(u64).range(250..=10000)
+    )]
+    pub interval_ms: u64,
+
+    /// Exclude motherboard embedded-controller sensors (included by default)
+    #[arg(long)]
+    pub no_ec: bool,
+
+    /// Write JSONL trace to this path (defaults to stdout)
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+}
+
+struct ReadOnlyFan {
+    name: String,
+    pwm_path: PathBuf,
+    rpm_path: PathBuf,
+    enable_path: PathBuf,
+}
+
+struct GpuPowerSource {
+    label: String,
+    hwmon_dir: PathBuf,
+    runtime_status: PathBuf,
+}
+
+struct RaplMeter {
+    energy_path: PathBuf,
+    max_uj: u64,
+    prev: Option<(Instant, u64)>,
+}
+
+impl RaplMeter {
+    fn open_cpu_package() -> Option<Self> {
+        let mut zones: Vec<PathBuf> = fs::read_dir("/sys/class/powercap")
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        zones.sort();
+        for zone in zones {
+            let name = fs::read_to_string(zone.join("name")).ok()?;
+            if !name.trim().starts_with("package") {
+                continue;
+            }
+            let energy_path = zone.join("energy_uj");
+            let initial = read_u64(&energy_path)?;
+            let max_uj = read_u64(&zone.join("max_energy_range_uj")).unwrap_or(u64::MAX);
+            return Some(Self {
+                energy_path,
+                max_uj,
+                prev: Some((Instant::now(), initial)),
+            });
+        }
+        None
+    }
+
+    fn sample_watts(&mut self) -> Option<f64> {
+        let now_uj = read_u64(&self.energy_path)?;
+        let now_t = Instant::now();
+        let watts = self.prev.and_then(|(prev_t, prev_uj)| {
+            let dt = now_t.duration_since(prev_t).as_secs_f64();
+            (dt > 0.0).then(|| rapl_energy_delta_uj(prev_uj, now_uj, self.max_uj) as f64 / 1e6 / dt)
+        });
+        self.prev = Some((now_t, now_uj));
+        watts
+    }
+}
+
+/// Compute wrapped RAPL energy counter delta in microjoules.
+pub(crate) fn rapl_energy_delta_uj(start: u64, end: u64, max_uj: u64) -> u64 {
+    if end >= start {
+        end - start
+    } else if max_uj >= start {
+        max_uj - start + end
+    } else {
+        0
+    }
+}
+
+pub fn run(args: ObserveArgs) -> Result<()> {
+    let include_ec = !args.no_ec;
+    let detected = sc_detect::detect_hardware(include_ec)?;
+    let instance_map = build_instance_map(&detected);
+
+    let mut sensors = Vec::new();
+    let mut sensor_meta = Vec::new();
+    for ds in &detected.sensors {
+        if let Ok(sensor) = Sensor::from_path(&ds.auto_name, &ds.hwmon_path, ds.index) {
+            sensor_meta.push(TraceSensorMeta {
+                name: ds.auto_name.clone(),
+                hwmon: ds.hwmon_chip.clone(),
+                index: ds.index,
+                hwmon_instance: hwmon_instance_for(&instance_map, &ds.hwmon_chip, &ds.hwmon_path),
+                label: ds.label.clone(),
+            });
+            sensors.push(sensor);
+        }
+    }
+
+    let mut fans = Vec::new();
+    let mut fan_meta = Vec::new();
+    for df in &detected.fans {
+        fan_meta.push(TraceFanMeta {
+            name: df.auto_name.clone(),
+            hwmon: df.hwmon_chip.clone(),
+            pwm_index: df.pwm_index,
+            hwmon_instance: hwmon_instance_for(&instance_map, &df.hwmon_chip, &df.hwmon_path),
+        });
+        fans.push(ReadOnlyFan {
+            name: df.auto_name.clone(),
+            pwm_path: df.hwmon_path.join(format!("pwm{}", df.pwm_index)),
+            rpm_path: df.hwmon_path.join(format!("fan{}_input", df.pwm_index)),
+            enable_path: df.hwmon_path.join(format!("pwm{}_enable", df.pwm_index)),
+        });
+    }
+
+    // Discover tachometer-only fans (e.g. asusec CPU_Opt) not exposed with pwmN.
+    let known_rpm_paths: std::collections::HashSet<PathBuf> =
+        fans.iter().map(|f| f.rpm_path.clone()).collect();
+    let tach_only_fans = discover_tach_only_fans(&known_rpm_paths);
+
+    // Discover GPU power meters, labeling dual-GPU hosts unambiguously.
+    let gpu_power_sources = discover_gpu_power_sources(&detected, &instance_map);
+    let mut rapl = RaplMeter::open_cpu_package();
+
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let header = TraceHeader {
+        schema_version: TRACE_SCHEMA_VERSION,
+        host: read_hostname(),
+        started_at_unix_s: started_unix,
+        interval_ms: args.interval_ms,
+        include_ec,
+        sensors: sensor_meta,
+        fans: fan_meta,
+    };
+
+    let mut writer: Box<dyn Write> = match &args.out {
+        Some(path) => {
+            let file = File::create(path)
+                .with_context(|| format!("failed to create trace output {}", path.display()))?;
+            Box::new(BufWriter::new(file))
+        }
+        None => Box::new(BufWriter::new(std::io::stdout().lock())),
+    };
+
+    write_record(&mut writer, &TraceRecord::Header(header))?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))?;
+
+    let interval = Duration::from_millis(args.interval_ms);
+    let deadline = Duration::from_secs(args.duration_seconds);
+    let start = Instant::now();
+    let mut prev_cpu_stat = read_proc_stat();
+    let mut sample_count = 0usize;
+
+    if args.out.is_some() {
+        eprintln!(
+            "Observing {} sensor(s), {} PWM fan(s), {} tach-only fan(s) for {}s (interval {}ms, read-only)...",
+            sensors.len(),
+            fans.len(),
+            tach_only_fans.len(),
+            args.duration_seconds,
+            args.interval_ms
+        );
+    }
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let tick_start = Instant::now();
+        let elapsed_s = start.elapsed().as_secs_f64();
+        let unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+
+        let mut temps_c = BTreeMap::new();
+        let mut parked_sensors = Vec::new();
+        for sensor in &sensors {
+            if sensor.is_parked() {
+                parked_sensors.push(sensor.name.clone());
+                continue;
+            }
+            if let Ok(t) = sensor.read_temp_c() {
+                if t.is_finite() && (-20.0..=150.0).contains(&t) {
+                    temps_c.insert(sensor.name.clone(), t);
+                }
+            }
+        }
+
+        let mut fan_samples = BTreeMap::new();
+        for fan in &fans {
+            let pwm = read_u8(&fan.pwm_path);
+            let rpm = read_u32(&fan.rpm_path);
+            let enable = read_u8(&fan.enable_path);
+            fan_samples.insert(fan.name.clone(), TraceFanSample { pwm, rpm, enable });
+        }
+        for (name, rpm_path) in &tach_only_fans {
+            if let Some(rpm) = read_u32(rpm_path) {
+                fan_samples.insert(
+                    name.clone(),
+                    TraceFanSample {
+                        pwm: None,
+                        rpm: Some(rpm),
+                        enable: None,
+                    },
+                );
+            }
+        }
+
+        let mut power_w = BTreeMap::new();
+        if let Some(watts) = rapl.as_mut().and_then(RaplMeter::sample_watts) {
+            power_w.insert("cpu".to_owned(), watts);
+        }
+        for gpu in &gpu_power_sources {
+            if is_gpu_suspended(&gpu.runtime_status) {
+                continue;
+            }
+            if let Some(watts) = read_hwmon_power_w(&gpu.hwmon_dir) {
+                power_w.insert(gpu.label.clone(), watts);
+            }
+        }
+
+        let cur_cpu_stat = read_proc_stat();
+        let cpu_util_pct = match (prev_cpu_stat, cur_cpu_stat) {
+            (Some(prev), Some(cur)) => cpu_busy_pct(prev, cur),
+            _ => None,
+        };
+        prev_cpu_stat = cur_cpu_stat;
+
+        let sample = TraceSample {
+            elapsed_s,
+            unix_s,
+            temps_c,
+            parked_sensors,
+            fans: fan_samples,
+            power_w,
+            load_avg_1m: read_load_avg_1m(),
+            cpu_util_pct,
+        };
+        write_record(&mut writer, &TraceRecord::Sample(sample))?;
+        sample_count += 1;
+
+        if start.elapsed() >= deadline {
+            break;
+        }
+        let step_elapsed = tick_start.elapsed();
+        if step_elapsed < interval {
+            let remaining = (interval - step_elapsed).min(deadline.saturating_sub(start.elapsed()));
+            sleep_interruptibly(&shutdown, remaining);
+        }
+    }
+
+    writer.flush().context("flush final trace")?;
+    if let Some(path) = &args.out {
+        eprintln!(
+            "Recorded {} samples ({:.1}s) to {}",
+            sample_count,
+            start.elapsed().as_secs_f64(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn sleep_interruptibly(shutdown: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !shutdown.load(Ordering::Relaxed) && Instant::now() < deadline {
+        std::thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn discover_tach_only_fans(
+    known_rpm_paths: &std::collections::HashSet<PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    let Ok(snap) = sc_hwmon::telemetry::read_snapshot(Path::new("/sys/class/hwmon")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for fan in snap.fans {
+        if known_rpm_paths.contains(&fan.path) {
+            continue;
+        }
+        if fan.rpm.unwrap_or(0) == 0 {
+            continue;
+        }
+        let suffix = fan
+            .label
+            .as_deref()
+            .map(|l| {
+                l.trim()
+                    .to_ascii_lowercase()
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("fan{}", fan.index));
+        out.push((format!("{}_{}", fan.chip, suffix), fan.path));
+    }
+    out
+}
+
+fn discover_gpu_power_sources(
+    detected: &DetectionResult,
+    instance_map: &HashMap<String, Vec<PathBuf>>,
+) -> Vec<GpuPowerSource> {
+    let mut gpu_chips: Vec<_> = detected
+        .chips
+        .iter()
+        .filter(|c| c.class == ChipClass::GpuTemp)
+        .collect();
+    gpu_chips.sort_by(|a, b| a.path.cmp(&b.path));
+    let multi = gpu_chips.len() > 1;
+    let mut out = Vec::new();
+    for chip in gpu_chips {
+        let inst = hwmon_instance_for(instance_map, &chip.name, &chip.path);
+        let label = if multi {
+            let is_discrete = chip.path.join("temp2_input").exists()
+                || read_u64(&chip.path.join("device/mem_info_vram_total"))
+                    .is_some_and(|v| v > 2 * 1024 * 1024 * 1024);
+            let tag = if is_discrete { "dgpu" } else { "igpu" };
+            format!("{}_{}_{}", tag, chip.name, inst.unwrap_or(0))
+        } else {
+            "gpu".to_owned()
+        };
+        out.push(GpuPowerSource {
+            label,
+            hwmon_dir: chip.path.clone(),
+            runtime_status: chip.path.join("device/power/runtime_status"),
+        });
+    }
+    out
+}
+
+fn is_gpu_suspended(runtime_status: &Path) -> bool {
+    fs::read_to_string(runtime_status)
+        .ok()
+        .is_some_and(|s| matches!(s.trim(), "suspended" | "suspending"))
+}
+
+fn read_hwmon_power_w(dir: &Path) -> Option<f64> {
+    ["power1_average", "power1_input"]
+        .iter()
+        .map(|f| dir.join(f))
+        .find_map(|p| read_u64(&p))
+        .map(|uw| uw as f64 / 1e6)
+}
+
+fn build_instance_map(result: &DetectionResult) -> HashMap<String, Vec<PathBuf>> {
+    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for chip in &result.chips {
+        let paths = map.entry(chip.name.clone()).or_default();
+        if !paths.contains(&chip.path) {
+            paths.push(chip.path.clone());
+        }
+    }
+    for paths in map.values_mut() {
+        paths.sort();
+    }
+    map
+}
+
+fn hwmon_instance_for(
+    map: &HashMap<String, Vec<PathBuf>>,
+    chip_name: &str,
+    hwmon_path: &Path,
+) -> Option<u32> {
+    let paths = map.get(chip_name)?;
+    if paths.len() <= 1 {
+        return None;
+    }
+    paths.iter().position(|p| p == hwmon_path).map(|i| i as u32)
+}
+
+fn read_hostname() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+fn read_load_avg_1m() -> Option<f64> {
+    fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn read_proc_stat() -> Option<(u64, u64)> {
+    let content = fs::read_to_string("/proc/stat").ok()?;
+    let line = content.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+    let total: u64 = vals.iter().sum();
+    Some((total.saturating_sub(idle), total))
+}
+
+fn cpu_busy_pct(prev: (u64, u64), cur: (u64, u64)) -> Option<f64> {
+    let dt = cur.1.saturating_sub(prev.1);
+    let db = cur.0.saturating_sub(prev.0);
+    (dt > 0).then(|| (100.0 * db as f64 / dt as f64).clamp(0.0, 100.0))
+}
+
+fn read_u8(path: &Path) -> Option<u8> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_u32(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapl_delta_handles_wraparound() {
+        assert_eq!(rapl_energy_delta_uj(100, 350, 1000), 250);
+        assert_eq!(rapl_energy_delta_uj(900, 50, 1000), 150);
+        assert_eq!(rapl_energy_delta_uj(1200, 50, 1000), 0);
+    }
+
+    #[test]
+    fn cpu_busy_percentage_computes_delta() {
+        assert!((cpu_busy_pct((100, 1000), (150, 1200)).unwrap() - 25.0).abs() < 1e-6);
+        assert_eq!(cpu_busy_pct((100, 1000), (100, 1000)), None);
+    }
+}

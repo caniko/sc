@@ -1,4 +1,5 @@
 class DerivativeConfig {
+  enabled: Boolean = true
   window_size: UInt
   boost_threshold: Number
   decay_rate: Number
@@ -14,6 +15,8 @@ class SensorConfig {
   hwmon: String
   index: UInt
   hwmon_instance: UInt? = null
+  smoothing_tau_s: Number = 0.0
+  emergency_temp_c: Number? = null
 }
 
 typealias FanPosition = "front" | "rear" | "top" | "bottom" | "side" | "cpu_cooler" | "gpu_cooler"
@@ -40,6 +43,10 @@ class FanConfig {
   sensors: Listing<String>
   curve: Listing<CurvePoint>
   sensor_curves: Listing<SensorCurve> = new {}
+  spin_up_dwell_s: Number = 0.0
+  max_pwm_step_per_sec: Number = 0.0
+  min_start_pwm: UInt8? = null
+  min_running_pwm: UInt8? = null
 }
 
 class SensorCurve {

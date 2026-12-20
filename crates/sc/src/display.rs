@@ -5,12 +5,20 @@ pub fn print_status(response: &Response) {
     match response {
         Response::Status(status) => {
             println!("Sensors:");
-            println!("  {:<15} {:>8} {:>10}", "Name", "Temp (C)", "dT/dt (C/s)");
-            println!("  {}", "-".repeat(35));
+            println!(
+                "  {:<15} {:>8} {:>8} {:>10}",
+                "Name", "Temp (C)", "Eff (C)", "dT/dt (C/s)"
+            );
+            println!("  {}", "-".repeat(45));
             for sensor in &status.sensors {
+                let eff = sensor
+                    .effective_temp_c
+                    .map(|t| format!("{t:>8.1}"))
+                    .unwrap_or_else(|| format!("{:>8}", "-"));
+                let flag = if sensor.emergency { " [EMERGENCY]" } else { "" };
                 println!(
-                    "  {:<15} {:>8.1} {:>+10.2}",
-                    sensor.name, sensor.temp_c, sensor.dt_per_sec
+                    "  {:<15} {:>8.1} {} {:>+10.2}{}",
+                    sensor.name, sensor.temp_c, eff, sensor.dt_per_sec, flag
                 );
             }
 

@@ -83,9 +83,11 @@ impl PowerMeter {
 fn energy_delta_uj(start: u64, end: u64, max_uj: u64) -> u64 {
     if end >= start {
         end - start
-    } else {
+    } else if max_uj >= start {
         // Counter wrapped once within the window.
         max_uj - start + end
+    } else {
+        0
     }
 }
 
@@ -101,5 +103,6 @@ mod tests {
     fn energy_counter_wraps() {
         assert_eq!(energy_delta_uj(100, 350, 1000), 250);
         assert_eq!(energy_delta_uj(900, 50, 1000), 150);
+        assert_eq!(energy_delta_uj(1200, 50, 1000), 0);
     }
 }

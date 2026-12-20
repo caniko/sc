@@ -1,8 +1,9 @@
+use anyhow::Result;
 use sc_core::config::Config;
 use sc_core::ipc::TuningResponse;
 use serde_json::Value;
 
-use crate::optimize::{OptimizedConfig, OptimizedFan};
+use crate::optimize::{OptimizedConfig, OptimizedFan, OptimizedSensor};
 
 /// Emit a complete NixOS module file from the config and optimization results.
 pub fn emit_nix(
@@ -11,6 +12,13 @@ pub fn emit_nix(
     tuning: Option<&TuningResponse>,
 ) -> String {
     emit_nix_inner(config, optimized, tuning, true)
+}
+
+/// Emit a standalone SmartCool Pkl configuration suitable for `sc config --validate`
+/// and `sc analyze --config` counterfactual simulation.
+pub fn emit_pkl(config: &Config, optimized: &OptimizedConfig) -> Result<String> {
+    let settings = build_settings(config, optimized);
+    crate::pkl_format::to_pkl(&settings)
 }
 
 fn emit_nix_inner(
@@ -48,6 +56,33 @@ fn emit_nix_inner(
         if !t.step_responses.is_empty() {
             let total_events: usize = t.step_responses.iter().map(|s| s.n_events).sum();
             out.push_str(&format!("# Step response events: {}\n", total_events));
+        }
+        for fc in &t.fan_curves {
+            out.push_str(&format!(
+                "# Fan {} RPM: max={} zero_rpm={} start={:?} min_run={:?}\n",
+                fc.fan, fc.max_rpm, fc.supports_zero_rpm, fc.start_pwm, fc.min_running_pwm
+            ));
+        }
+        for b in &t.idle_baselines {
+            out.push_str(&format!(
+                "# Idle {}: cooled={:.1}C quiet={:?} noise_sd={:?}\n",
+                b.sensor, b.cooled_idle_c, b.quiet_idle_c, b.residual_noise_c
+            ));
+        }
+        for p in &t.power_couplings {
+            out.push_str(&format!(
+                "# Power coupling {} ({}): {:+.2} W/+10 PWM (R² = {:.3})\n",
+                p.fan, p.load, p.watts_per_10_pwm, p.r_squared
+            ));
+        }
+        for sw in &t.speed_sweeps {
+            out.push_str(&format!(
+                "# Speed sweep {} ({}): strict_knee={:?} quiet_knee={:?}\n",
+                sw.load,
+                sw.fans.join(", "),
+                sw.knee_pwm,
+                sw.quiet_knee_pwm
+            ));
         }
     }
     if !optimized.has_tuning_data {
@@ -103,9 +138,33 @@ fn emit_nix_inner(
 
 /// Emit Nix from a detected config with no tuning data (pass-through curves).
 pub fn emit_nix_from_detected(config: &Config) -> String {
+    let optimized = passthrough_optimized(config);
+    let mut output = emit_nix_inner(config, &optimized, None, false);
+    output.insert_str(
+        0,
+        "# Detection is an unverified hardware inventory. Review topology and run sc-nixgen benchmark --apply before enabling SmartCool.\n",
+    );
+    output
+}
+
+pub fn emit_pkl_from_detected(config: &Config) -> Result<String> {
+    let optimized = passthrough_optimized(config);
+    emit_pkl(config, &optimized)
+}
+
+fn passthrough_optimized(config: &Config) -> OptimizedConfig {
     use sc_core::config::CurvePoint;
 
-    let optimized = OptimizedConfig {
+    OptimizedConfig {
+        sensors: config
+            .sensors
+            .iter()
+            .map(|s| OptimizedSensor {
+                name: s.name.clone(),
+                smoothing_tau_s: s.smoothing_tau_s,
+                emergency_temp_c: s.emergency_temp_c,
+            })
+            .collect(),
         fans: config
             .fans
             .iter()
@@ -121,17 +180,16 @@ pub fn emit_nix_from_detected(config: &Config) -> String {
                     })
                     .collect(),
                 sensor_curves: f.sensor_curves.clone(),
+                spin_up_dwell_s: f.spin_up_dwell_s,
+                max_pwm_step_per_sec: f.max_pwm_step_per_sec,
+                min_start_pwm: f.min_start_pwm,
+                min_running_pwm: f.min_running_pwm,
             })
             .collect(),
         has_tuning_data: false,
         hysteresis: config.hysteresis,
-    };
-    let mut output = emit_nix_inner(config, &optimized, None, false);
-    output.insert_str(
-        0,
-        "# Detection is an unverified hardware inventory. Review topology and run sc-nixgen benchmark --apply before enabling SmartCool.\n",
-    );
-    output
+        derivative_enabled: config.derivative.enabled,
+    }
 }
 
 /// Build a serializable settings struct from optimized config.
@@ -139,6 +197,7 @@ fn build_settings(config: &Config, optimized: &OptimizedConfig) -> Settings {
     Settings {
         poll_interval_ms: config.poll_interval_ms,
         derivative: Derivative {
+            enabled: optimized.derivative_enabled,
             window_size: config.derivative.window_size,
             boost_threshold: config.derivative.boost_threshold,
             decay_rate: config.derivative.decay_rate,
@@ -146,11 +205,16 @@ fn build_settings(config: &Config, optimized: &OptimizedConfig) -> Settings {
         sensors: config
             .sensors
             .iter()
-            .map(|s| Sensor {
-                name: s.name.clone(),
-                hwmon: s.hwmon.clone(),
-                index: s.index,
-                hwmon_instance: s.hwmon_instance,
+            .map(|s| {
+                let opt = optimized.sensors.iter().find(|os| os.name == s.name);
+                Sensor {
+                    name: s.name.clone(),
+                    hwmon: s.hwmon.clone(),
+                    index: s.index,
+                    hwmon_instance: s.hwmon_instance,
+                    smoothing_tau_s: opt.map_or(s.smoothing_tau_s, |o| o.smoothing_tau_s),
+                    emergency_temp_c: opt.map_or(s.emergency_temp_c, |o| o.emergency_temp_c),
+                }
             })
             .collect(),
         fans: optimized
@@ -174,6 +238,10 @@ fn build_settings(config: &Config, optimized: &OptimizedConfig) -> Settings {
                         })
                         .collect(),
                     sensor_curves: opt_fan.sensor_curves.clone(),
+                    spin_up_dwell_s: opt_fan.spin_up_dwell_s,
+                    max_pwm_step_per_sec: opt_fan.max_pwm_step_per_sec,
+                    min_start_pwm: opt_fan.min_start_pwm,
+                    min_running_pwm: opt_fan.min_running_pwm,
                 }
             })
             .collect(),
@@ -292,8 +360,13 @@ struct Settings {
     tuning: sc_core::config::TuningConfig,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(serde::Serialize)]
 struct Derivative {
+    enabled: bool,
     window_size: usize,
     boost_threshold: f64,
     decay_rate: f64,
@@ -306,6 +379,10 @@ struct Sensor {
     index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     hwmon_instance: Option<u32>,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    smoothing_tau_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emergency_temp_c: Option<f64>,
 }
 
 #[derive(serde::Serialize)]
@@ -320,6 +397,14 @@ struct Fan {
     curve: Vec<CurvePointOut>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sensor_curves: Vec<sc_core::config::SensorCurve>,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    spin_up_dwell_s: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    max_pwm_step_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_start_pwm: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_running_pwm: Option<u8>,
 }
 
 #[derive(serde::Serialize)]
@@ -340,6 +425,7 @@ mod tests {
             hysteresis: 0,
             poll_interval_ms: 2000,
             derivative: DerivativeConfig {
+                enabled: true,
                 window_size: 10,
                 boost_threshold: 2.0,
                 decay_rate: 0.5,
@@ -349,6 +435,8 @@ mod tests {
                 hwmon: "k10temp".into(),
                 index: 1,
                 hwmon_instance: None,
+                smoothing_tau_s: 0.0,
+                emergency_temp_c: None,
             }],
             fans: vec![FanConfig {
                 sensor_curves: Vec::new(),
@@ -366,12 +454,21 @@ mod tests {
                     CurvePoint { temp: 45, pwm: 20 },
                     CurvePoint { temp: 85, pwm: 200 },
                 ],
+                spin_up_dwell_s: 0.0,
+                max_pwm_step_per_sec: 0.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
             }],
             nvidia: vec![],
             tuning: Default::default(),
         };
 
         let optimized = OptimizedConfig {
+            sensors: vec![OptimizedSensor {
+                name: "cpu".into(),
+                smoothing_tau_s: 15.0,
+                emergency_temp_c: Some(95.5),
+            }],
             fans: vec![OptimizedFan {
                 name: "fan".into(),
                 sensors: vec!["cpu".into()],
@@ -380,10 +477,27 @@ mod tests {
                     CurvePoint { temp: 85, pwm: 200 },
                 ],
                 sensor_curves: vec![],
+                spin_up_dwell_s: 25.0,
+                max_pwm_step_per_sec: 5.0,
+                min_start_pwm: Some(45),
+                min_running_pwm: Some(30),
             }],
             has_tuning_data: false,
-            hysteresis: 0,
+            hysteresis: 4,
+            derivative_enabled: false,
         };
+
+        let pkl = emit_pkl(&config, &optimized).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pkl_path = dir.path().join("candidate.pkl");
+        std::fs::write(&pkl_path, &pkl).unwrap();
+        let loaded = sc_core::config::load(&pkl_path).unwrap();
+        assert!(!loaded.derivative.enabled);
+        assert_eq!(loaded.hysteresis, 4);
+        assert_eq!(loaded.sensors[0].smoothing_tau_s, 15.0);
+        assert_eq!(loaded.sensors[0].emergency_temp_c, Some(95.5));
+        assert_eq!(loaded.fans[0].spin_up_dwell_s, 25.0);
+        assert_eq!(loaded.fans[0].min_running_pwm, Some(30));
 
         let nix = emit_nix(&config, &optimized, None);
 
