@@ -218,7 +218,12 @@ pub fn analyze_trace(
         let mut sorted: Vec<f64> = series.iter().map(|&(_, t)| t).collect();
         sorted.sort_by(f64::total_cmp);
 
-        let mut jitters: Vec<f64> = series.windows(2).map(|w| (w[1].1 - w[0].1).abs()).collect();
+        let gap_threshold_s = (nominal_step_s * 1.75).max(1e-6);
+        let mut jitters: Vec<f64> = series
+            .windows(2)
+            .filter(|w| w[1].0 - w[0].0 <= gap_threshold_s)
+            .map(|w| (w[1].1 - w[0].1).abs())
+            .collect();
         jitters.sort_by(f64::total_cmp);
 
         let threshold = excursion_threshold(name, opts.spike_threshold_c);
@@ -738,8 +743,15 @@ fn collect_episode_buckets<T: Copy>(
     let mut buckets = DurationBuckets::default();
     let mut start_t: Option<f64> = None;
     let mut last_active_t = 0.0;
+    let gap_threshold_s = (nominal_step_s * 1.75).max(1e-6);
 
     for &(t, val) in series {
+        if let Some(s) = start_t {
+            if t - last_active_t > gap_threshold_s {
+                buckets.record((last_active_t - s).max(0.0) + nominal_step_s);
+                start_t = None;
+            }
+        }
         if active(val) {
             if start_t.is_none() {
                 start_t = Some(t);
@@ -853,11 +865,12 @@ fn resolve_sensor_mapping(
             let by_hwmon = header.and_then(|h| {
                 h.sensors
                     .iter()
-                    .find(|m| {
+                    .filter(|m| {
                         m.hwmon == sc.hwmon
                             && m.index == sc.index
                             && instance_matches(m.hwmon_instance, sc.hwmon_instance)
                     })
+                    .min_by_key(|m| m.hwmon_instance.unwrap_or(0))
                     .map(|m| m.name.clone())
             });
             (sc.name.clone(), by_hwmon)
@@ -887,11 +900,12 @@ fn resolve_fan_mapping(
             let by_hwmon = header.and_then(|h| {
                 h.fans
                     .iter()
-                    .find(|m| {
+                    .filter(|m| {
                         m.hwmon == fc.hwmon
                             && m.pwm_index == fc.pwm_index
                             && instance_matches(m.hwmon_instance, fc.hwmon_instance)
                     })
+                    .min_by_key(|m| m.hwmon_instance.unwrap_or(0))
                     .map(|m| m.name.clone())
             });
             (fc.name.clone(), by_hwmon)
@@ -900,7 +914,10 @@ fn resolve_fan_mapping(
 }
 
 fn instance_matches(meta: Option<u32>, cfg: Option<u32>) -> bool {
-    meta.unwrap_or(0) == cfg.unwrap_or(0)
+    match cfg {
+        Some(req) => meta.unwrap_or(0) == req,
+        None => true,
+    }
 }
 
 fn compute_observed_fan_proxies(samples: &[TraceSample]) -> HashMap<String, f64> {
@@ -935,6 +952,11 @@ fn excursion_threshold(sensor_name: &str, cpu_spike_threshold_c: f64) -> f64 {
 }
 
 fn estimate_step_secs(header: Option<&TraceHeader>, samples: &[TraceSample]) -> f64 {
+    if let Some(h) = header {
+        if h.interval_ms > 0 {
+            return (h.interval_ms as f64 / 1000.0).max(0.05);
+        }
+    }
     if samples.len() >= 2 {
         let mut diffs: Vec<f64> = samples
             .windows(2)
@@ -943,12 +965,10 @@ fn estimate_step_secs(header: Option<&TraceHeader>, samples: &[TraceSample]) -> 
             .collect();
         if !diffs.is_empty() {
             diffs.sort_by(f64::total_cmp);
-            return diffs[diffs.len() / 2];
+            return diffs[(diffs.len() - 1) / 2];
         }
     }
-    header
-        .map(|h| (h.interval_ms as f64 / 1000.0).max(0.1))
-        .unwrap_or(1.0)
+    1.0
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -1264,5 +1284,157 @@ mod tests {
         assert!((tach.pct_stopped - 60.0).abs() < 1e-6);
         // 2 start/stop transitions over 40 s = 180/h.
         assert!((tach.start_stop_transitions_per_hour - 180.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn omitted_hwmon_instance_resolves_first_matching_input_and_breaks_gap_episodes() {
+        let header = TraceHeader {
+            schema_version: 1,
+            host: "dual-gpu".into(),
+            started_at_unix_s: 1_700_000_000,
+            interval_ms: 1000,
+            include_ec: false,
+            sensors: vec![
+                TraceSensorMeta {
+                    name: "igpu_edge".into(),
+                    hwmon: "amdgpu".into(),
+                    hwmon_instance: Some(0),
+                    index: 1,
+                    label: Some("edge".into()),
+                },
+                TraceSensorMeta {
+                    name: "dgpu_junction".into(),
+                    hwmon: "amdgpu".into(),
+                    hwmon_instance: Some(1),
+                    index: 2,
+                    label: Some("junction".into()),
+                },
+            ],
+            fans: vec![TraceFanMeta {
+                name: "dgpu_fan".into(),
+                hwmon: "amdgpu".into(),
+                hwmon_instance: Some(1),
+                pwm_index: 1,
+            }],
+        };
+
+        // Active at t=0, suspended from t=1..599 (omitted), active again at t=600, quiet at t=601.
+        let samples = vec![
+            TraceSample {
+                elapsed_s: 0.0,
+                unix_s: 1_700_000_000.0,
+                temps_c: BTreeMap::from([
+                    ("igpu_edge".into(), 40.0),
+                    ("dgpu_junction".into(), 70.0),
+                ]),
+                parked_sensors: Vec::new(),
+                fans: BTreeMap::from([(
+                    "dgpu_fan".into(),
+                    TraceFanSample {
+                        pwm: Some(200),
+                        rpm: Some(1800),
+                        enable: Some(2),
+                    },
+                )]),
+                power_w: BTreeMap::new(),
+                load_avg_1m: None,
+                cpu_util_pct: None,
+            },
+            TraceSample {
+                elapsed_s: 600.0,
+                unix_s: 1_700_000_600.0,
+                temps_c: BTreeMap::from([
+                    ("igpu_edge".into(), 40.0),
+                    ("dgpu_junction".into(), 70.0),
+                ]),
+                parked_sensors: Vec::new(),
+                fans: BTreeMap::from([(
+                    "dgpu_fan".into(),
+                    TraceFanSample {
+                        pwm: Some(200),
+                        rpm: Some(1800),
+                        enable: Some(2),
+                    },
+                )]),
+                power_w: BTreeMap::new(),
+                load_avg_1m: None,
+                cpu_util_pct: None,
+            },
+            TraceSample {
+                elapsed_s: 601.0,
+                unix_s: 1_700_000_601.0,
+                temps_c: BTreeMap::from([
+                    ("igpu_edge".into(), 40.0),
+                    ("dgpu_junction".into(), 50.0),
+                ]),
+                parked_sensors: Vec::new(),
+                fans: BTreeMap::from([(
+                    "dgpu_fan".into(),
+                    TraceFanSample {
+                        pwm: Some(0),
+                        rpm: Some(0),
+                        enable: Some(2),
+                    },
+                )]),
+                power_w: BTreeMap::new(),
+                load_avg_1m: None,
+                cpu_util_pct: None,
+            },
+        ];
+
+        let opts = AnalysisOptions::default();
+        let report = analyze_trace(Some(&header), &samples, &opts).unwrap();
+        assert_eq!(report.fans[0].loud_episodes, 2);
+        assert_eq!(report.fans[0].loud_buckets.le_10s, 2);
+        assert_eq!(report.fans[0].loud_buckets.gt_600s, 0);
+        assert_eq!(report.fans[0].loud_buckets.s181_600, 0);
+
+        // Custom-named sensor with omitted hwmon_instance must match dgpu (instance 1)
+        // because instance 0 only exposes index 1 (matches Sensor::from_config).
+        let cfg = Config {
+            poll_interval_ms: 1000,
+            hysteresis: 3,
+            derivative: DerivativeConfig {
+                enabled: false,
+                window_size: 10,
+                boost_threshold: 2.0,
+                decay_rate: 0.5,
+            },
+            sensors: vec![SensorConfig {
+                name: "custom_junc".into(),
+                hwmon: "amdgpu".into(),
+                hwmon_instance: None,
+                index: 2,
+                smoothing_tau_s: 0.0,
+                emergency_temp_c: None,
+            }],
+            fans: vec![FanConfig {
+                name: "custom_gpu_fan".into(),
+                hwmon: "amdgpu".into(),
+                hwmon_instance: None,
+                pwm_index: 1,
+                sensors: vec!["custom_junc".into()],
+                curve: vec![
+                    CurvePoint { temp: 40, pwm: 0 },
+                    CurvePoint { temp: 90, pwm: 200 },
+                ],
+                sensor_curves: Vec::new(),
+                topology: FanTopology {
+                    position: FanPosition::GpuCooler,
+                    direction: AirflowDirection::Exhaust,
+                    group: None,
+                },
+                spin_up_dwell_s: 0.0,
+                max_pwm_step_per_sec: 0.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
+            }],
+            nvidia: Vec::new(),
+            tuning: Default::default(),
+        };
+
+        let sim = simulate_config("dual-gpu", Some(&header), &samples, &cfg, &opts).unwrap();
+        assert_eq!(sim.fans[0].fail_safe_ticks, 0);
+        assert!(sim.fans[0].relative_acoustic_db_vs_observed.is_some());
     }
 }

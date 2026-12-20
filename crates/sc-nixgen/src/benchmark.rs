@@ -1373,7 +1373,7 @@ fn run_speed_sweep(
     levels.dedup();
 
     let mut points = Vec::new();
-    let mut baseline_powers: Vec<f64> = Vec::new();
+    let mut baseline_powers: Vec<Option<f64>> = Vec::new();
     let mut baseline_freq: Option<f64> = None;
     for &pwm in &levels {
         hw.interrupt.check()?;
@@ -1398,13 +1398,10 @@ fn run_speed_sweep(
             .zip(power_start)
             .map(|(m, s)| m.as_ref().zip(s).and_then(|(m, s)| m.end(s)))
             .collect();
-        let device_powers_w: Vec<f64> =
-            if !meters.is_empty() && power_vals.iter().all(Option::is_some) {
-                power_vals.iter().flatten().copied().collect()
-            } else {
-                Vec::new()
-            };
-        let total_power_w = (!device_powers_w.is_empty()).then(|| device_powers_w.iter().sum());
+        let device_powers_w: Vec<Option<f64>> = power_vals;
+        let total_power_w = (!device_powers_w.is_empty()
+            && device_powers_w.iter().all(Option::is_some))
+        .then(|| device_powers_w.iter().flatten().sum());
         let mean_freq_mhz = if load == "cpu" {
             read_mean_cpu_freq_mhz()
         } else {
@@ -1454,7 +1451,10 @@ fn run_speed_sweep(
             && baseline_powers
                 .iter()
                 .zip(&device_powers_w)
-                .any(|(&base, &cur)| base > 0.0 && (base - cur) / base > 0.25);
+                .any(|(base, cur)| {
+                    base.zip(*cur)
+                        .is_some_and(|(b, c)| b > 0.0 && (b - c) / b > 0.25)
+                });
         let severe_freq_drop = baseline_freq
             .zip(mean_freq_mhz)
             .is_some_and(|(base, cur)| base > 0.0 && (base - cur) / base > 0.15);
@@ -1515,14 +1515,17 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
                     return false;
                 }
                 if clamped {
-                    match power_within_tol(ref_pt, pt, power_tol) {
-                        Some(ok) => ok,
-                        None => match (ref_pt.mean_freq_mhz, pt.mean_freq_mhz) {
-                            (Some(base), Some(cur)) if base > 0.0 => {
-                                (base - cur) / base <= freq_tol
+                    match evaluate_power_evidence(ref_pt, pt, power_tol) {
+                        PowerEvidence::Pass => true,
+                        PowerEvidence::FailOrIncomplete => false,
+                        PowerEvidence::Unmetered => {
+                            match (ref_pt.mean_freq_mhz, pt.mean_freq_mhz) {
+                                (Some(base), Some(cur)) if base > 0.0 => {
+                                    (base - cur) / base <= freq_tol
+                                }
+                                _ => false, // Fail closed on Tjmax-clamped load without power or clock proof.
                             }
-                            _ => false, // Fail closed on Tjmax-clamped load without power or clock proof.
-                        },
+                        }
                     }
                 } else {
                     let temps_ok = ref_pt.temps_c.iter().all(|(sensor, &ref_t)| {
@@ -1534,7 +1537,10 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
                             !quiet_mode || cur_t <= sensor_throttle_c(sensor) - 3.0;
                         within_tol && below_throttle
                     });
-                    let power_ok = power_within_tol(ref_pt, pt, power_tol).unwrap_or(true);
+                    let power_ok = match evaluate_power_evidence(ref_pt, pt, power_tol) {
+                        PowerEvidence::Pass | PowerEvidence::Unmetered => true,
+                        PowerEvidence::FailOrIncomplete => false,
+                    };
                     temps_ok && power_ok
                 }
             })
@@ -1547,25 +1553,63 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
     (strict, quiet)
 }
 
-fn power_within_tol(ref_pt: &SpeedSweepPoint, pt: &SpeedSweepPoint, tol: f64) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerEvidence {
+    /// Single or zero devices with no power meter available at all.
+    Unmetered,
+    /// Complete per-device power evidence met the tolerance.
+    Pass,
+    /// A metered device exceeded tolerance, a meter dropped out, or a
+    /// multi-device sweep has incomplete meter coverage.
+    FailOrIncomplete,
+}
+
+fn evaluate_power_evidence(
+    ref_pt: &SpeedSweepPoint,
+    pt: &SpeedSweepPoint,
+    tol: f64,
+) -> PowerEvidence {
     if !ref_pt.device_powers_w.is_empty() {
-        if pt.device_powers_w.len() != ref_pt.device_powers_w.len() {
-            return Some(false);
+        let has_any_meter = ref_pt.device_powers_w.iter().any(Option::is_some);
+        let has_missing_meter = ref_pt.device_powers_w.iter().any(Option::is_none);
+        if !has_any_meter && ref_pt.device_powers_w.len() <= 1 {
+            // Single unmetered device (e.g. CPU without RAPL) — fall back to clock/temp rules.
+            return PowerEvidence::Unmetered;
+        }
+        if has_missing_meter || pt.device_powers_w.len() != ref_pt.device_powers_w.len() {
+            // Incomplete multi-device meter coverage fails closed just like `assess`.
+            return PowerEvidence::FailOrIncomplete;
         }
         let mut checked = false;
-        for (&base, &cur) in ref_pt.device_powers_w.iter().zip(&pt.device_powers_w) {
-            if base > 0.0 {
-                checked = true;
-                if (base - cur) / base > tol {
-                    return Some(false);
+        for (base_opt, cur_opt) in ref_pt.device_powers_w.iter().zip(&pt.device_powers_w) {
+            match (base_opt, cur_opt) {
+                (Some(base), Some(cur)) if *base > 0.0 => {
+                    checked = true;
+                    if (*base - *cur) / *base > tol {
+                        return PowerEvidence::FailOrIncomplete;
+                    }
                 }
+                (Some(base), None) if *base > 0.0 => return PowerEvidence::FailOrIncomplete,
+                (None, _) => return PowerEvidence::FailOrIncomplete,
+                _ => {}
             }
         }
-        return checked.then_some(true);
+        return if checked {
+            PowerEvidence::Pass
+        } else {
+            PowerEvidence::Unmetered
+        };
     }
     match (ref_pt.power_w, pt.power_w) {
-        (Some(base), Some(cur)) if base > 0.0 => Some((base - cur) / base <= tol),
-        _ => None,
+        (Some(base), Some(cur)) if base > 0.0 => {
+            if (base - cur) / base <= tol {
+                PowerEvidence::Pass
+            } else {
+                PowerEvidence::FailOrIncomplete
+            }
+        }
+        (Some(base), None) if base > 0.0 => PowerEvidence::FailOrIncomplete,
+        _ => PowerEvidence::Unmetered,
     }
 }
 
@@ -2566,21 +2610,40 @@ mod stats_tests {
 
     #[test]
     fn multi_gpu_sweep_rejects_single_device_power_throttling() {
-        let mk = |pwm: u8, powers: Vec<f64>| SpeedSweepPoint {
+        let mk = |pwm: u8, powers: Vec<Option<f64>>| SpeedSweepPoint {
             pwm,
             fan_rpms: vec![1200],
             temps_c: std::collections::BTreeMap::from([("gpu".to_string(), 99.0)]),
-            power_w: Some(powers.iter().sum()),
+            power_w: powers
+                .iter()
+                .all(Option::is_some)
+                .then(|| powers.iter().flatten().sum()),
             device_powers_w: powers,
             mean_freq_mhz: None,
         };
         // Aggregate drop is only 2.73% (330 W -> 321 W), but GPU 1 dropped 30% (30 W -> 21 W).
         let pts = vec![
-            mk(60, vec![300.0, 21.0]),
-            mk(155, vec![298.0, 29.5]),
-            mk(255, vec![300.0, 30.0]),
+            mk(60, vec![Some(300.0), Some(21.0)]),
+            mk(155, vec![Some(298.0), Some(29.5)]),
+            mk(255, vec![Some(300.0), Some(30.0)]),
         ];
         assert_eq!(select_speed_sweep_knees(&pts, 0.5), (Some(155), Some(155)));
+
+        // Incomplete multi-GPU meter coverage (one working meter + one None) must fail closed
+        // even when temperatures are not Tjmax-clamped.
+        let mk_cool = |pwm: u8, powers: Vec<Option<f64>>| SpeedSweepPoint {
+            pwm,
+            fan_rpms: vec![1200],
+            temps_c: std::collections::BTreeMap::from([("gpu".to_string(), 75.0)]),
+            power_w: None,
+            device_powers_w: powers,
+            mean_freq_mhz: None,
+        };
+        let partial = vec![
+            mk_cool(60, vec![Some(220.0), None]),
+            mk_cool(255, vec![Some(300.0), None]),
+        ];
+        assert_eq!(select_speed_sweep_knees(&partial, 0.5), (None, None));
     }
 
     #[test]
