@@ -948,7 +948,7 @@ fn compute_observed_fan_proxies(samples: &[TraceSample]) -> HashMap<String, f64>
     }
     accum
         .into_iter()
-        .filter_map(|(k, (sum, n))| (n > 0).then(|| (k, sum / n as f64)))
+        .filter_map(|(k, (sum, n))| (n > 0).then_some((k, sum / n as f64)))
         .collect()
 }
 

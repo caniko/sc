@@ -1333,7 +1333,7 @@ fn read_mean_cpu_freq_mhz() -> Option<f64> {
             }
         }
     }
-    (count > 0).then(|| sum_khz / count as f64 / 1000.0)
+    (count > 0).then_some(sum_khz / count as f64 / 1000.0)
 }
 
 /// Sweep the load's `needed_fans` downward from 255 PWM toward their floor
