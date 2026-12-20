@@ -327,22 +327,23 @@ pub fn simulate_config(
     let mut cur_lag_s = vec![0.0f64; n_fans];
     let mut max_lag_s = vec![0.0f64; n_fans];
 
-    let mut last_elapsed: Option<f64> = None;
+    let nominal_step_s = estimate_step_secs(header, samples);
+    let gap_threshold_s = (nominal_step_s.max(poll_s) * 1.75).max(1e-6);
+    let t_end = samples.last().unwrap().elapsed_s;
+    let mut tick_t = samples[0].elapsed_s;
+    let mut sample_idx = 0usize;
+    let mut prev_tick_t: Option<f64> = None;
 
-    for (idx, sample) in samples.iter().enumerate() {
-        let dt_secs = if idx == 0 {
-            last_elapsed = Some(sample.elapsed_s);
-            poll_s.clamp(0.001, 60.0)
-        } else {
-            let prev = last_elapsed.unwrap();
-            let raw_dt = sample.elapsed_s - prev;
-            if raw_dt < poll_s - 1e-6 {
-                continue;
-            }
-            last_elapsed = Some(sample.elapsed_s);
-            raw_dt.clamp(0.001, 60.0)
+    while tick_t <= t_end + 1e-6 {
+        while sample_idx + 1 < samples.len() && samples[sample_idx + 1].elapsed_s <= tick_t + 1e-6 {
+            sample_idx += 1;
+        }
+        let sample = &samples[sample_idx];
+        let dt_secs = match prev_tick_t {
+            None => poll_s.clamp(0.001, 60.0),
+            Some(prev) => (tick_t - prev).clamp(0.001, 60.0),
         };
-
+        prev_tick_t = Some(tick_t);
         let mut readings: HashMap<String, SensorReading> =
             HashMap::with_capacity(config.sensors.len());
         let mut raw_active: HashMap<String, f64> = HashMap::with_capacity(config.sensors.len());
@@ -394,7 +395,7 @@ pub fn simulate_config(
         });
 
         for (fi, (fan_cfg, fan_out)) in config.fans.iter().zip(tick.fans.iter()).enumerate() {
-            fan_pwm_series[fi].push((sample.elapsed_s, fan_out.target_pwm));
+            fan_pwm_series[fi].push((tick_t, fan_out.target_pwm));
             if fan_out.emergency_bypass {
                 emergency_ticks[fi] += 1;
             }
@@ -425,6 +426,16 @@ pub fn simulate_config(
                 cur_lag_s[fi] = 0.0;
             }
         }
+
+        let next_t = tick_t + poll_s;
+        if sample_idx + 1 < samples.len() {
+            let next_sample_t = samples[sample_idx + 1].elapsed_s;
+            if next_sample_t - sample.elapsed_s > gap_threshold_s && next_t < next_sample_t - 1e-6 {
+                tick_t = next_sample_t;
+                continue;
+            }
+        }
+        tick_t = next_t;
     }
 
     let duration_s =
@@ -855,25 +866,27 @@ fn resolve_sensor_mapping(
         }
     }
 
+    let has_header_sensors = header.is_some_and(|h| !h.sensors.is_empty());
     config
         .sensors
         .iter()
         .map(|sc| {
-            if present.contains(sc.name.as_str()) {
-                return (sc.name.clone(), Some(sc.name.clone()));
-            }
-            let by_hwmon = header.and_then(|h| {
-                h.sensors
-                    .iter()
-                    .filter(|m| {
-                        m.hwmon == sc.hwmon
-                            && m.index == sc.index
-                            && instance_matches(m.hwmon_instance, sc.hwmon_instance)
-                    })
-                    .min_by_key(|m| m.hwmon_instance.unwrap_or(0))
-                    .map(|m| m.name.clone())
-            });
-            (sc.name.clone(), by_hwmon)
+            let mapped = if has_header_sensors {
+                header.and_then(|h| {
+                    h.sensors
+                        .iter()
+                        .filter(|m| {
+                            m.hwmon == sc.hwmon
+                                && m.index == sc.index
+                                && instance_matches(m.hwmon_instance, sc.hwmon_instance)
+                        })
+                        .min_by_key(|m| m.hwmon_instance.unwrap_or(0))
+                        .map(|m| m.name.clone())
+                })
+            } else {
+                present.contains(sc.name.as_str()).then(|| sc.name.clone())
+            };
+            (sc.name.clone(), mapped)
         })
         .collect()
 }
@@ -890,25 +903,27 @@ fn resolve_fan_mapping(
         }
     }
 
+    let has_header_fans = header.is_some_and(|h| !h.fans.is_empty());
     config
         .fans
         .iter()
         .map(|fc| {
-            if present.contains(fc.name.as_str()) {
-                return (fc.name.clone(), Some(fc.name.clone()));
-            }
-            let by_hwmon = header.and_then(|h| {
-                h.fans
-                    .iter()
-                    .filter(|m| {
-                        m.hwmon == fc.hwmon
-                            && m.pwm_index == fc.pwm_index
-                            && instance_matches(m.hwmon_instance, fc.hwmon_instance)
-                    })
-                    .min_by_key(|m| m.hwmon_instance.unwrap_or(0))
-                    .map(|m| m.name.clone())
-            });
-            (fc.name.clone(), by_hwmon)
+            let mapped = if has_header_fans {
+                header.and_then(|h| {
+                    h.fans
+                        .iter()
+                        .filter(|m| {
+                            m.hwmon == fc.hwmon
+                                && m.pwm_index == fc.pwm_index
+                                && instance_matches(m.hwmon_instance, fc.hwmon_instance)
+                        })
+                        .min_by_key(|m| m.hwmon_instance.unwrap_or(0))
+                        .map(|m| m.name.clone())
+                })
+            } else {
+                present.contains(fc.name.as_str()).then(|| fc.name.clone())
+            };
+            (fc.name.clone(), mapped)
         })
         .collect()
 }
@@ -1436,5 +1451,119 @@ mod tests {
         let sim = simulate_config("dual-gpu", Some(&header), &samples, &cfg, &opts).unwrap();
         assert_eq!(sim.fans[0].fail_safe_ticks, 0);
         assert!(sim.fans[0].relative_acoustic_db_vs_observed.is_some());
+    }
+
+    #[test]
+    fn hardware_identity_precedes_name_and_poll_schedule_catches_non_integer_spike() {
+        let header = TraceHeader {
+            schema_version: 1,
+            host: "test".into(),
+            started_at_unix_s: 1_700_000_000,
+            interval_ms: 1000,
+            include_ec: false,
+            sensors: vec![
+                TraceSensorMeta {
+                    name: "cpu".into(),
+                    hwmon: "k10temp".into(),
+                    hwmon_instance: None,
+                    index: 1,
+                    label: Some("Tctl".into()),
+                },
+                TraceSensorMeta {
+                    name: "cpu_ccd1".into(),
+                    hwmon: "k10temp".into(),
+                    hwmon_instance: None,
+                    index: 3,
+                    label: Some("Tccd1".into()),
+                },
+            ],
+            fans: vec![TraceFanMeta {
+                name: "fan2".into(),
+                hwmon: "nct6799".into(),
+                hwmon_instance: None,
+                pwm_index: 2,
+            }],
+        };
+
+        // 1 s trace where Tctl ("cpu") stays at 60 C while Tccd1 ("cpu_ccd1", index 3)
+        // spikes to 96 C at t=3 s. Candidate names its sensor "cpu" targeting index 3
+        // with poll_interval_ms = 1500 (schedule 0, 1.5, 3.0, 4.5, 6.0).
+        let samples: Vec<TraceSample> = (0..=6)
+            .map(|t| TraceSample {
+                elapsed_s: t as f64,
+                unix_s: 1_700_000_000.0 + t as f64,
+                temps_c: BTreeMap::from([
+                    ("cpu".into(), 60.0),
+                    ("cpu_ccd1".into(), if t == 3 { 96.0 } else { 55.0 }),
+                ]),
+                parked_sensors: Vec::new(),
+                fans: BTreeMap::from([(
+                    "fan2".into(),
+                    TraceFanSample {
+                        pwm: Some(80),
+                        rpm: Some(900),
+                        enable: Some(1),
+                    },
+                )]),
+                power_w: BTreeMap::new(),
+                load_avg_1m: None,
+                cpu_util_pct: None,
+            })
+            .collect();
+
+        let cfg = Config {
+            poll_interval_ms: 1500,
+            hysteresis: 3,
+            derivative: DerivativeConfig {
+                enabled: false,
+                window_size: 10,
+                boost_threshold: 2.0,
+                decay_rate: 0.5,
+            },
+            sensors: vec![SensorConfig {
+                name: "cpu".into(), // collides with trace's index-1 name, targets index 3!
+                hwmon: "k10temp".into(),
+                hwmon_instance: None,
+                index: 3,
+                smoothing_tau_s: 15.0,
+                emergency_temp_c: Some(95.0),
+            }],
+            fans: vec![FanConfig {
+                name: "fan2".into(),
+                hwmon: "nct6799".into(),
+                hwmon_instance: None,
+                pwm_index: 2,
+                sensors: vec!["cpu".into()],
+                curve: vec![
+                    CurvePoint { temp: 50, pwm: 40 },
+                    CurvePoint { temp: 95, pwm: 255 },
+                ],
+                sensor_curves: Vec::new(),
+                topology: FanTopology {
+                    position: FanPosition::CpuCooler,
+                    direction: AirflowDirection::Exhaust,
+                    group: None,
+                },
+                spin_up_dwell_s: 12.0,
+                max_pwm_step_per_sec: 8.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
+            }],
+            nvidia: Vec::new(),
+            tuning: Default::default(),
+        };
+
+        let sim = simulate_config(
+            "poll-1500",
+            Some(&header),
+            &samples,
+            &cfg,
+            &AnalysisOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(sim.fans[0].fail_safe_ticks, 0);
+        assert_eq!(sim.fans[0].behavior.samples, 5); // 0.0, 1.5, 3.0, 4.5, 6.0
+        assert_eq!(sim.fans[0].emergency_bypass_ticks, 1); // caught 96 C at t=3.0 on index 3
+        assert_eq!(sim.fans[0].behavior.max_pwm, 255);
     }
 }

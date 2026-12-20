@@ -169,7 +169,7 @@ pub fn run(args: ObserveArgs) -> Result<()> {
     // Discover tachometer-only fans (e.g. asusec CPU_Opt) not exposed with pwmN.
     let known_rpm_paths: std::collections::HashSet<PathBuf> =
         fans.iter().map(|f| f.rpm_path.clone()).collect();
-    let tach_only_fans = discover_tach_only_fans(&known_rpm_paths);
+    let tach_only_fans = discover_tach_only_fans(&known_rpm_paths, include_ec);
 
     // Discover GPU power meters, labeling dual-GPU hosts unambiguously.
     let gpu_power_sources = discover_gpu_power_sources(&detected, &instance_map);
@@ -341,50 +341,78 @@ fn sample_pwm_fan(fan: &ReadOnlyFan) -> Option<TraceFanSample> {
 
 fn discover_tach_only_fans(
     known_rpm_paths: &std::collections::HashSet<PathBuf>,
+    include_ec: bool,
 ) -> Vec<TachOnlyFan> {
-    discover_tach_only_fans_in(Path::new("/sys/class/hwmon"), known_rpm_paths)
+    discover_tach_only_fans_in(Path::new("/sys/class/hwmon"), known_rpm_paths, include_ec)
 }
 
 fn discover_tach_only_fans_in(
     hwmon_root: &Path,
     known_rpm_paths: &std::collections::HashSet<PathBuf>,
+    include_ec: bool,
 ) -> Vec<TachOnlyFan> {
-    let Ok(snap) = sc_hwmon::telemetry::read_snapshot(hwmon_root) else {
+    let Ok(entries) = fs::read_dir(hwmon_root) else {
         return Vec::new();
     };
+    let mut chips: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    chips.sort();
+
     let mut out = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
-    for fan in snap.fans {
-        if known_rpm_paths.contains(&fan.path) {
+    for chip_dir in chips {
+        let Ok(chip_raw) = fs::read_to_string(chip_dir.join("name")) else {
+            continue;
+        };
+        let chip = chip_raw.trim().to_owned();
+        if !include_ec && sc_detect::classify_chip(&chip) == ChipClass::MotherboardEc {
             continue;
         }
-        let suffix = fan
-            .label
-            .as_deref()
-            .map(|l| {
-                l.trim()
-                    .to_ascii_lowercase()
-                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        let Ok(files) = fs::read_dir(&chip_dir) else {
+            continue;
+        };
+        let mut fan_inputs: Vec<(u32, PathBuf)> = files
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let fname = e.file_name();
+                let s = fname.to_str()?;
+                let idx: u32 = s
+                    .strip_prefix("fan")?
+                    .strip_suffix("_input")?
+                    .parse()
+                    .ok()?;
+                Some((idx, e.path()))
             })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("fan{}", fan.index));
-        let mut name = format!("{}_{}", fan.chip, suffix);
-        if !seen_names.insert(name.clone()) {
-            name = format!("{}_{}", name, fan.index);
-            seen_names.insert(name.clone());
+            .collect();
+        fan_inputs.sort_by_key(|(idx, _)| *idx);
+
+        let runtime_status =
+            sc_hwmon::is_gpu_chip(&chip).then(|| chip_dir.join("device/power/runtime_status"));
+        for (index, path) in fan_inputs {
+            if known_rpm_paths.contains(&path) {
+                continue;
+            }
+            let label = fs::read_to_string(chip_dir.join(format!("fan{index}_label")))
+                .ok()
+                .map(|l| l.trim().to_owned());
+            let suffix = label
+                .as_deref()
+                .map(|l| {
+                    l.to_ascii_lowercase()
+                        .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("fan{index}"));
+            let mut name = format!("{chip}_{suffix}");
+            if !seen_names.insert(name.clone()) {
+                name = format!("{name}_{index}");
+                seen_names.insert(name.clone());
+            }
+            out.push(TachOnlyFan {
+                name,
+                rpm_path: path,
+                runtime_status: runtime_status.clone(),
+            });
         }
-        let runtime_status = sc_hwmon::is_gpu_chip(&fan.chip)
-            .then(|| {
-                fan.path
-                    .parent()
-                    .map(|p| p.join("device/power/runtime_status"))
-            })
-            .flatten();
-        out.push(TachOnlyFan {
-            name,
-            rpm_path: fan.path,
-            runtime_status,
-        });
     }
     out
 }
@@ -561,10 +589,14 @@ mod tests {
         fs::write(hw0.join("fan2_input"), "1800\n").unwrap();
 
         let known = std::collections::HashSet::new();
-        let found = discover_tach_only_fans_in(dir.path(), &known);
-        assert_eq!(found.len(), 2);
-        assert!(found.iter().any(|f| f.name == "asusec_cpu_opt"));
-        assert!(found.iter().any(|f| f.name == "asusec_w_pump"));
+        let found_ec = discover_tach_only_fans_in(dir.path(), &known, true);
+        assert_eq!(found_ec.len(), 2);
+        assert!(found_ec.iter().any(|f| f.name == "asusec_cpu_opt"));
+        assert!(found_ec.iter().any(|f| f.name == "asusec_w_pump"));
+
+        // `--no-ec` must skip EC chips before touching their tach inputs.
+        let found_no_ec = discover_tach_only_fans_in(dir.path(), &known, false);
+        assert!(found_no_ec.is_empty());
     }
 
     #[test]

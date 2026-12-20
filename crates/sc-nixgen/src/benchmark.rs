@@ -1672,22 +1672,29 @@ fn phase_sensor_noise_sds(m: &PhaseMeasurement, sensor_names: &[String]) -> Vec<
 fn set_units(fans: &mut [Fan], hw: &Hardware, mask: u32) -> Result<Vec<u8>> {
     let mut applied = Vec::with_capacity(hw.units.len());
     for (bit, &u) in hw.units.iter().enumerate() {
-        let target = if mask >> bit & 1 == 1 {
-            255
-        } else {
-            hw.classified[u].floor_pwm
-        };
+        let active = (mask >> bit & 1) == 1;
         let rep = &hw.classified[u].name;
         for (c, idx) in hw.classified.iter().zip(hw.fan_idx) {
             let follows = matches!(&c.role, FanRole::CaseFollower { representative } if representative == rep);
             if let (true, Some(i)) = (follows, idx) {
-                write_pwm_safe(&mut fans[*i], target)?;
+                write_pwm_safe(&mut fans[*i], unit_member_target_pwm(c.floor_pwm, active))?;
             }
         }
         let i = hw.fan_idx[u].expect("sweep units are controllable");
-        applied.push(write_pwm_safe(&mut fans[i], target)?);
+        applied.push(write_pwm_safe(
+            &mut fans[i],
+            unit_member_target_pwm(hw.classified[u].floor_pwm, active),
+        )?);
     }
     Ok(applied)
+}
+
+fn unit_member_target_pwm(member_floor_pwm: u8, unit_active: bool) -> u8 {
+    if unit_active {
+        255
+    } else {
+        member_floor_pwm
+    }
 }
 
 /// A unit and its group followers.
