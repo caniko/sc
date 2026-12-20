@@ -1,12 +1,13 @@
 mod acoustic;
+mod analyze;
 mod asusd;
 mod controller;
 mod display;
 mod ipc_server;
 mod nvidia;
+mod observe;
 mod process;
 mod thermal;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -25,6 +26,10 @@ enum Command {
         #[command(subcommand)]
         command: acoustic::Command,
     },
+    /// Record read-only hwmon temperatures, fan PWMs/RPMs, and load as JSONL
+    Observe(observe::ObserveArgs),
+    /// Analyze hwmon traces, thinkfan journals, and simulate candidate configs
+    Analyze(analyze::AnalyzeArgs),
     /// Run the fan control daemon
     Daemon {
         /// Path to configuration file (Pkl format)
@@ -58,6 +63,8 @@ fn main() -> Result<()> {
 
     match cli.command {
         Command::Acoustic { command } => acoustic::run(command),
+        Command::Observe(args) => observe::run(args),
+        Command::Analyze(args) => analyze::run(args),
         Command::Daemon {
             config: config_path,
         } => controller::run_daemon(&config_path),

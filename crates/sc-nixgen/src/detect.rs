@@ -40,6 +40,8 @@ pub fn build_config(result: &DetectionResult) -> Config {
             hwmon: s.hwmon_chip.clone(),
             index: s.index,
             hwmon_instance: hwmon_instance_for(&instance_map, &s.hwmon_chip, &s.hwmon_path),
+            smoothing_tau_s: 0.0,
+            emergency_temp_c: None,
         })
         .collect();
 
@@ -60,6 +62,10 @@ pub fn build_config(result: &DetectionResult) -> Config {
                 topology: infer_topology(fan),
                 sensors: mapped_sensors.iter().map(|s| s.auto_name.clone()).collect(),
                 curve,
+                spin_up_dwell_s: 0.0,
+                max_pwm_step_per_sec: 0.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
             }
         })
         .collect();
@@ -68,6 +74,7 @@ pub fn build_config(result: &DetectionResult) -> Config {
         hysteresis: 0,
         poll_interval_ms: 2000,
         derivative: DerivativeConfig {
+            enabled: true,
             window_size: 10,
             boost_threshold: 2.0,
             decay_rate: 0.5,

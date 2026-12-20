@@ -238,6 +238,59 @@
     };
   };
   quietCfg = quietSystem.config;
+  quietDaemonSystem = eval {
+    services.smartcool.enable = true;
+    services.smartcool.settings = {
+      poll_interval_ms = 2000;
+      hysteresis = 4;
+      derivative = {
+        enabled = false;
+        window_size = 10;
+        boost_threshold = 2.0;
+        decay_rate = 0.5;
+      };
+      sensors = [
+        {
+          name = "cpu";
+          hwmon = "k10temp";
+          index = 1;
+          smoothing_tau_s = 15.0;
+          emergency_temp_c = 95.5;
+        }
+      ];
+      fans = [
+        {
+          name = "case-fan";
+          hwmon = "nct6799";
+          pwm_index = 1;
+          topology = {
+            position = "front";
+            direction = "intake";
+          };
+          sensors = ["cpu"];
+          curve = [
+            {
+              temp = 55;
+              pwm = 0;
+            }
+            {
+              temp = 85;
+              pwm = 0;
+            }
+            {
+              temp = 95;
+              pwm = 255;
+            }
+          ];
+          spin_up_dwell_s = 25.0;
+          max_pwm_step_per_sec = 5.0;
+          min_start_pwm = 45;
+          min_running_pwm = 30;
+        }
+      ];
+    };
+  };
+  quietDaemonCfg = quietDaemonSystem.config;
 in {
   module-asusd-quiet = pkgs.runCommand "smartcool-module-asusd-quiet" {} ''
     test "${quietCfg.systemd.services.smartcool-asusd-quiet.serviceConfig.Type}" = notify
@@ -271,6 +324,24 @@ in {
       pklx eval ${basicCfg.environment.etc."smartcool/config.pkl".source} > "$TMPDIR/config.nix"
       grep -F 'poll_interval_ms = 2000' "$TMPDIR/config.nix"
       ${package}/bin/sc config --validate ${basicCfg.environment.etc."smartcool/config.pkl".source}
+      touch $out
+    '';
+
+  module-quiet-daemon =
+    pkgs.runCommand "smartcool-module-quiet-daemon" {
+      nativeBuildInputs = [
+        pklx
+        pkgs.cacert
+      ];
+      SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+    } ''
+      pklx eval ${quietDaemonCfg.environment.etc."smartcool/config.pkl".source} > "$TMPDIR/quiet-config.nix"
+      grep -F 'enabled = false' "$TMPDIR/quiet-config.nix"
+      grep -F 'smoothing_tau_s = 15' "$TMPDIR/quiet-config.nix"
+      grep -F 'emergency_temp_c = 95.5' "$TMPDIR/quiet-config.nix"
+      grep -F 'spin_up_dwell_s = 25' "$TMPDIR/quiet-config.nix"
+      grep -F 'min_running_pwm = 30' "$TMPDIR/quiet-config.nix"
+      ${package}/bin/sc config --validate ${quietDaemonCfg.environment.etc."smartcool/config.pkl".source}
       touch $out
     '';
 

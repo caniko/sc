@@ -28,8 +28,19 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TuningConfig {}
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DerivativeConfig {
+    /// Enable proactive derivative boost. Disable for spiky Zen 5 sensors.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Number of samples in the rolling window
     pub window_size: usize,
     /// °C/s threshold to trigger proactive fan boost
@@ -50,6 +61,12 @@ pub struct SensorConfig {
     /// Defaults to 0 (first match). Ordered by sysfs hwmon number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwmon_instance: Option<u32>,
+    /// Optional first-order EWMA smoothing time constant in seconds (0 disables smoothing).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub smoothing_tau_s: f64,
+    /// Raw temperature (°C) that bypasses smoothing, dwell, and slew immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_temp_c: Option<f64>,
 }
 
 /// Physical location of a fan in the case.
@@ -108,6 +125,18 @@ pub struct FanConfig {
     /// the fan runs at the highest PWM any linked sensor asks for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sensor_curves: Vec<SensorCurve>,
+    /// Seconds desired PWM must remain above current PWM before ramping up.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub spin_up_dwell_s: f64,
+    /// Maximum PWM slew rate in PWM units per second (0 = unlimited).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub max_pwm_step_per_sec: f64,
+    /// Measured minimum PWM to start a stopped fan from 0 RPM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_start_pwm: Option<u8>,
+    /// Measured lowest PWM that sustains rotation once spinning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_running_pwm: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +281,18 @@ fn validate(config: &Config) -> Result<()> {
             sensor.name
         );
         anyhow::ensure!(
+            sensor.smoothing_tau_s.is_finite() && (0.0..=600.0).contains(&sensor.smoothing_tau_s),
+            "sensor '{}' smoothing_tau_s must be finite and within 0..=600",
+            sensor.name
+        );
+        if let Some(limit) = sensor.emergency_temp_c {
+            anyhow::ensure!(
+                limit.is_finite() && (30.0..=145.0).contains(&limit),
+                "sensor '{}' emergency_temp_c must be finite and within 30..=145",
+                sensor.name
+            );
+        }
+        anyhow::ensure!(
             sensor_names.insert(sensor.name.as_str()),
             "duplicate sensor name '{}'",
             sensor.name
@@ -283,6 +324,31 @@ fn validate(config: &Config) -> Result<()> {
             "fan '{}' shares its hwmon channel with another fan",
             fan.name
         );
+        anyhow::ensure!(
+            fan.spin_up_dwell_s.is_finite() && (0.0..=600.0).contains(&fan.spin_up_dwell_s),
+            "fan '{}' spin_up_dwell_s must be finite and within 0..=600",
+            fan.name
+        );
+        anyhow::ensure!(
+            fan.max_pwm_step_per_sec.is_finite()
+                && (0.0..=255.0).contains(&fan.max_pwm_step_per_sec),
+            "fan '{}' max_pwm_step_per_sec must be finite and within 0..=255",
+            fan.name
+        );
+        if let Some(pwm) = fan.min_start_pwm {
+            anyhow::ensure!(
+                pwm >= 1,
+                "fan '{}' min_start_pwm must be >= 1 when set",
+                fan.name
+            );
+        }
+        if let Some(pwm) = fan.min_running_pwm {
+            anyhow::ensure!(
+                pwm >= 1,
+                "fan '{}' min_running_pwm must be >= 1 when set",
+                fan.name
+            );
+        }
         anyhow::ensure!(
             !fan.sensors.is_empty(),
             "fan '{}' must reference at least one sensor",
@@ -373,6 +439,10 @@ mod tests {
                 CurvePoint { temp: 75, pwm: 130 },
                 CurvePoint { temp: 85, pwm: 200 },
             ],
+            spin_up_dwell_s: 0.0,
+            max_pwm_step_per_sec: 0.0,
+            min_start_pwm: None,
+            min_running_pwm: None,
         }
     }
 
@@ -381,6 +451,7 @@ mod tests {
             hysteresis: 0,
             poll_interval_ms: 2000,
             derivative: DerivativeConfig {
+                enabled: true,
                 window_size: 10,
                 boost_threshold: 2.0,
                 decay_rate: 0.5,
@@ -390,6 +461,8 @@ mod tests {
                 hwmon: "k10temp".into(),
                 index: 1,
                 hwmon_instance: None,
+                smoothing_tau_s: 0.0,
+                emergency_temp_c: None,
             }],
             fans: vec![test_fan()],
             nvidia: vec![],
@@ -644,5 +717,60 @@ fans = new Listing {}
 
         let err = load(&path).unwrap_err().to_string();
         assert!(err.contains("at least one sensor is required"));
+    }
+
+    #[test]
+    fn validation_checks_quiet_control_bounds() {
+        let mut config = test_config();
+        config.sensors[0].smoothing_tau_s = -1.0;
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("smoothing_tau_s"));
+
+        let mut config = test_config();
+        config.sensors[0].emergency_temp_c = Some(25.0);
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("emergency_temp_c"));
+
+        let mut config = test_config();
+        config.fans[0].spin_up_dwell_s = 700.0;
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("spin_up_dwell_s"));
+
+        let mut config = test_config();
+        config.fans[0].max_pwm_step_per_sec = 300.0;
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("max_pwm_step_per_sec"));
+
+        let mut config = test_config();
+        config.fans[0].min_start_pwm = Some(0);
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("min_start_pwm"));
+
+        let mut config = test_config();
+        config.fans[0].min_running_pwm = Some(0);
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("min_running_pwm"));
+
+        let mut config = test_config();
+        config.derivative.enabled = false;
+        config.sensors[0].smoothing_tau_s = 15.0;
+        config.sensors[0].emergency_temp_c = Some(95.5);
+        config.fans[0].spin_up_dwell_s = 25.0;
+        config.fans[0].max_pwm_step_per_sec = 5.0;
+        config.fans[0].min_start_pwm = Some(45);
+        config.fans[0].min_running_pwm = Some(30);
+        validate(&config).unwrap();
     }
 }

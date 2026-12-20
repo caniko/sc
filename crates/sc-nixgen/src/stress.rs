@@ -185,11 +185,17 @@ fn cpu_burn_loop(running: &AtomicBool) {
 // ─── GPU card discovery ──────────────────────────────────────────────────────
 
 /// Find all DRM card paths that use the amdgpu driver.
+/// Find AMD DRM card paths to stress. When both an integrated and a discrete
+/// `amdgpu` card are present (e.g. Ryzen iGPU + discrete RX 7900 XTX), prefer
+/// discrete cards exposing a junction sensor (`temp2_input`) or > 2 GiB VRAM.
 fn find_amdgpu_cards() -> Result<Vec<PathBuf>> {
-    let mut cards = Vec::new();
-    let drm_dir = PathBuf::from("/sys/class/drm");
+    find_amdgpu_cards_in(std::path::Path::new("/sys/class/drm"))
+}
 
-    let entries = std::fs::read_dir(&drm_dir).context("failed to read /sys/class/drm")?;
+fn find_amdgpu_cards_in(drm_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let mut cards = Vec::new();
+    let entries = std::fs::read_dir(drm_dir)
+        .with_context(|| format!("failed to read {}", drm_dir.display()))?;
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -206,7 +212,6 @@ fn find_amdgpu_cards() -> Result<Vec<PathBuf>> {
         if let Ok(target) = std::fs::read_link(&driver_link) {
             if let Some(driver_name) = target.file_name() {
                 if driver_name == "amdgpu" {
-                    // Verify perf level file exists
                     let perf_path = card_path.join("device/power_dpm_force_performance_level");
                     if perf_path.exists() {
                         cards.push(card_path);
@@ -217,7 +222,45 @@ fn find_amdgpu_cards() -> Result<Vec<PathBuf>> {
     }
 
     cards.sort();
-    Ok(cards)
+    Ok(prefer_discrete_amdgpu_cards(cards))
+}
+
+/// Filter out integrated AMD GPUs when at least one discrete AMD GPU is present.
+pub(crate) fn is_discrete_amdgpu_card(card_path: &std::path::Path) -> bool {
+    const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+    if let Ok(vram) = std::fs::read_to_string(card_path.join("device/mem_info_vram_total")) {
+        if vram
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|bytes| bytes > TWO_GIB)
+        {
+            return true;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(card_path.join("device/hwmon")) {
+        for entry in entries.flatten() {
+            if entry.path().join("temp2_input").exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prefer_discrete_amdgpu_cards(cards: Vec<PathBuf>) -> Vec<PathBuf> {
+    if cards.len() <= 1 {
+        return cards;
+    }
+    let discrete: Vec<PathBuf> = cards
+        .iter()
+        .filter(|c| is_discrete_amdgpu_card(c))
+        .cloned()
+        .collect();
+    if discrete.is_empty() {
+        cards
+    } else {
+        discrete
+    }
 }
 
 #[cfg(test)]
@@ -239,5 +282,24 @@ mod tests {
 
         assert!(process.stop().is_err());
         assert_eq!(std::fs::read_to_string(good).unwrap(), "auto");
+    }
+
+    #[test]
+    fn prefers_discrete_amdgpu_over_igpu_when_both_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let igpu = dir.path().join("card0");
+        let dgpu = dir.path().join("card1");
+        std::fs::create_dir_all(igpu.join("device/hwmon/hwmon0")).unwrap();
+        std::fs::create_dir_all(dgpu.join("device/hwmon/hwmon1")).unwrap();
+        std::fs::write(igpu.join("device/mem_info_vram_total"), "536870912\n").unwrap();
+        std::fs::write(dgpu.join("device/mem_info_vram_total"), "25753026560\n").unwrap();
+        std::fs::write(dgpu.join("device/hwmon/hwmon1/temp2_input"), "46000\n").unwrap();
+
+        let chosen = prefer_discrete_amdgpu_cards(vec![igpu.clone(), dgpu.clone()]);
+        assert_eq!(chosen, vec![dgpu]);
+
+        // Single iGPU host still keeps its card.
+        let single = prefer_discrete_amdgpu_cards(vec![igpu.clone()]);
+        assert_eq!(single, vec![igpu]);
     }
 }

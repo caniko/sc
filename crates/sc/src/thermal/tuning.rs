@@ -63,13 +63,10 @@ pub struct ThermalSystem {
 }
 
 impl ThermalSystem {
-    pub fn new(poll_interval_secs: f64, sensor_names: &[String]) -> Self {
-        let integrals = sensor_names
+    pub fn new(poll_interval_secs: f64, sensor_baselines: &[(String, f64)]) -> Self {
+        let integrals = sensor_baselines
             .iter()
-            .map(|s| {
-                // Default baseline: 40°C (reasonable for desktop motherboard sensors)
-                (s.clone(), ThermalIntegral::new(40.0, 30))
-            })
+            .map(|(name, baseline)| (name.clone(), ThermalIntegral::new(*baseline, 30)))
             .collect();
 
         Self {

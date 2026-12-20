@@ -32,6 +32,10 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
 
+        /// Also write a standalone SmartCool Pkl config (for `sc analyze --config` / `sc-nixgen generate`)
+        #[arg(long)]
+        output_pkl: Option<PathBuf>,
+
         /// Generate a topology Pkl template for the benchmark command
         #[arg(long)]
         topology_template: Option<PathBuf>,
@@ -53,6 +57,14 @@ enum Command {
         /// Also generate optimized NixOS config from benchmark results
         #[arg(long)]
         generate_nix: Option<PathBuf>,
+
+        /// Also generate a standalone SmartCool Pkl config from benchmark results
+        #[arg(long)]
+        output_pkl: Option<PathBuf>,
+
+        /// Optimization profile for generated configs
+        #[arg(long, value_enum, default_value_t = optimize::OptimizationProfile::Quiet)]
+        profile: optimize::OptimizationProfile,
 
         /// Minimum coupling |beta| to assign a sensor to a fan (C per +10 PWM)
         #[arg(long, default_value = "0.02")]
@@ -115,6 +127,14 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
 
+        /// Also write a standalone SmartCool Pkl config (for `sc analyze --config`)
+        #[arg(long)]
+        output_pkl: Option<PathBuf>,
+
+        /// Optimization profile for generated configs
+        #[arg(long, value_enum, default_value_t = optimize::OptimizationProfile::Quiet)]
+        profile: optimize::OptimizationProfile,
+
         /// Minimum coupling |beta| to assign a sensor to a fan (C per +10 PWM)
         #[arg(long, default_value = "0.02")]
         coupling_threshold: f64,
@@ -128,6 +148,7 @@ fn main() -> Result<()> {
         Command::Detect {
             include_ec,
             output,
+            output_pkl,
             topology_template,
         } => {
             let result = sc_detect::detect_hardware(include_ec)?;
@@ -136,6 +157,13 @@ fn main() -> Result<()> {
             let text = emit::emit_nix_from_detected(&config);
 
             write_output(&text, output.as_deref())?;
+
+            if let Some(pkl_path) = output_pkl {
+                let pkl = emit::emit_pkl_from_detected(&config)?;
+                std::fs::write(&pkl_path, &pkl)
+                    .with_context(|| format!("failed to write {}", pkl_path.display()))?;
+                eprintln!("Pkl config written to {}", pkl_path.display());
+            }
 
             // Generate topology template if requested
             if let Some(topo_path) = topology_template {
@@ -154,10 +182,11 @@ fn main() -> Result<()> {
             include_ec,
             output,
             generate_nix,
+            output_pkl,
+            profile,
             coupling_threshold,
             apply,
         } => {
-            // Load topology
             let topo = benchmark::load_topology(&topology_path)?;
 
             // Auto-detect hardware
@@ -190,8 +219,8 @@ fn main() -> Result<()> {
                 .with_context(|| format!("failed to write {}", output.display()))?;
             eprintln!("Tuning data written to {}", output.display());
 
-            // Optionally generate Nix config
-            if let Some(nix_path) = generate_nix {
+            // Optionally generate Nix and/or Pkl config
+            if generate_nix.is_some() || output_pkl.is_some() {
                 // Drop fans that failed preflight. A controllable fan without a
                 // significant coupling stays and keeps its default sensors.
                 let controllable_config = filter_uncontrollable_fans(&config, &uncontrollable);
@@ -200,11 +229,21 @@ fn main() -> Result<()> {
                     &controllable_config,
                     Some(&tuning),
                     coupling_threshold,
+                    profile,
                 );
-                let nix_output = emit::emit_nix(&controllable_config, &optimized, Some(&tuning));
-                std::fs::write(&nix_path, &nix_output)
-                    .with_context(|| format!("failed to write {}", nix_path.display()))?;
-                eprintln!("NixOS config written to {}", nix_path.display());
+                if let Some(nix_path) = generate_nix {
+                    let nix_output =
+                        emit::emit_nix(&controllable_config, &optimized, Some(&tuning));
+                    std::fs::write(&nix_path, &nix_output)
+                        .with_context(|| format!("failed to write {}", nix_path.display()))?;
+                    eprintln!("NixOS config written to {}", nix_path.display());
+                }
+                if let Some(pkl_path) = output_pkl {
+                    let pkl_output = emit::emit_pkl(&controllable_config, &optimized)?;
+                    std::fs::write(&pkl_path, &pkl_output)
+                        .with_context(|| format!("failed to write {}", pkl_path.display()))?;
+                    eprintln!("Pkl config written to {}", pkl_path.display());
+                }
             }
 
             Ok(())
@@ -236,6 +275,8 @@ fn main() -> Result<()> {
             config: config_path,
             tuning: tuning_path,
             output,
+            output_pkl,
+            profile,
             coupling_threshold,
         } => {
             let config = sc_core::config::load(&config_path)
@@ -251,7 +292,14 @@ fn main() -> Result<()> {
                 None => None,
             };
 
-            let optimized = optimize::optimize_config(&config, tuning.as_ref(), coupling_threshold);
+            let optimized =
+                optimize::optimize_config(&config, tuning.as_ref(), coupling_threshold, profile);
+            if let Some(pkl_path) = output_pkl {
+                let pkl_output = emit::emit_pkl(&config, &optimized)?;
+                std::fs::write(&pkl_path, &pkl_output)
+                    .with_context(|| format!("failed to write {}", pkl_path.display()))?;
+                eprintln!("Pkl config written to {}", pkl_path.display());
+            }
             let nix_output = emit::emit_nix(&config, &optimized, tuning.as_ref());
 
             write_output(&nix_output, output.as_deref())

@@ -5,19 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::thermal::{derivative::DerivativeTracker, tuning::ThermalSystem};
+use crate::thermal::tuning::ThermalSystem;
 use sc_core::config::Config;
+use sc_core::control::{ControlEngine, SensorReading, TickInput};
 use sc_core::ipc;
 use sc_hwmon::{
     fan::{Fan, FanControlGuard},
     sensor::Sensor,
 };
-
-/// Resolved runtime state for a single managed fan.
-struct ManagedFan {
-    config_idx: usize,
-    derivative_boost: f64,
-}
 
 pub fn run_daemon(config_path: &Path) -> Result<()> {
     init_tracing();
@@ -26,20 +21,17 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
 
     let config = sc_core::config::load(config_path)?;
 
-    // Resolve sensors
-    // (sensor, derivative window, hysteresis-held temperature)
-    let mut sensors: Vec<(Sensor, DerivativeTracker, Option<f64>)> = Vec::new();
+    let mut sensors: Vec<Sensor> = Vec::new();
     for sc in &config.sensors {
         let sensor = Sensor::from_config(&sc.name, &sc.hwmon, sc.index, sc.hwmon_instance)
             .with_context(|| format!("failed to initialize sensor '{}'", sc.name))?;
-        let tracker = DerivativeTracker::new(config.derivative.window_size);
         tracing::info!(
             sensor = %sc.name,
             hwmon = %sc.hwmon,
             index = sc.index,
             "initialized sensor"
         );
-        sensors.push((sensor, tracker, None));
+        sensors.push(sensor);
     }
 
     // NVML fans: validated against the hardware before any are touched. The
@@ -74,13 +66,7 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
     // The guard restores every acquired channel on all ordinary error, panic,
     // signal, and shutdown paths.
     let mut fan_control = FanControlGuard::new(&mut fans);
-    let mut managed_fans: Vec<ManagedFan> = Vec::new();
-    for (i, (fan, fc)) in fan_control
-        .fans_mut()
-        .iter_mut()
-        .zip(config.fans.iter())
-        .enumerate()
-    {
+    for (fan, fc) in fan_control.fans_mut().iter_mut().zip(config.fans.iter()) {
         fan.set_manual()
             .with_context(|| format!("failed to set fan '{}' to manual mode", fc.name))?;
         tracing::info!(
@@ -89,17 +75,13 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
             pwm_index = fc.pwm_index,
             "initialized fan (manual mode)"
         );
-        managed_fans.push(ManagedFan {
-            config_idx: i,
-            derivative_boost: 0.0,
-        });
     }
 
-    // Initialize thermal integral tracking
-    let sensor_names: Vec<String> = config.sensors.iter().map(|s| s.name.clone()).collect();
+    let sensor_baselines = sensor_baselines_from_config(&config);
     let mut thermal_system =
-        ThermalSystem::new(config.poll_interval_ms as f64 / 1000.0, &sensor_names);
-    tracing::info!("initialized thermal integral tracking");
+        ThermalSystem::new(config.poll_interval_ms as f64 / 1000.0, &sensor_baselines);
+    let mut engine = ControlEngine::new(config.clone());
+    tracing::info!("initialized control engine and thermal integral tracking");
 
     // Set up shared state for IPC
     let shared_state = Arc::new(Mutex::new(crate::ipc_server::DaemonState {
@@ -113,6 +95,10 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
             load_profiles: Vec::new(),
             cross_correlations: Vec::new(),
             thermal_integrals: Vec::new(),
+            fan_curves: Vec::new(),
+            idle_baselines: Vec::new(),
+            power_couplings: Vec::new(),
+            speed_sweeps: Vec::new(),
         },
     }));
 
@@ -125,20 +111,26 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))?;
 
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
+    let nominal_dt = config.poll_interval_ms as f64 / 1000.0;
+    let mut last_tick: Option<Instant> = None;
     let mut ready = false;
 
     // Main control loop
     while !shutdown.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
+        let dt_secs = last_tick.map_or(nominal_dt, |prev| {
+            tick_start.duration_since(prev).as_secs_f64()
+        });
+        last_tick = Some(tick_start);
 
         for gpu in &mut gpus {
             gpu.tick();
         }
         control_tick(
-            &config,
-            &mut sensors,
+            &sensors,
             fan_control.fans_mut(),
-            &mut managed_fans,
+            &mut engine,
+            dt_secs,
             &mut thermal_system,
             &shared_state,
         )
@@ -154,7 +146,7 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
             tracing::info!(
                 poll_ms = config.poll_interval_ms,
                 sensors = sensors.len(),
-                fans = managed_fans.len(),
+                fans = fan_control.fans_mut().len(),
                 "daemon ready"
             );
         }
@@ -179,6 +171,34 @@ pub fn run_daemon(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Derive each sensor's thermal-integral baseline from the lowest first-point
+/// temperature of curves referencing that sensor (checking per-sensor
+/// `sensor_curves` before `fan.curve`), defaulting to `40.0` °C.
+fn sensor_baselines_from_config(config: &Config) -> Vec<(String, f64)> {
+    config
+        .sensors
+        .iter()
+        .map(|sensor| {
+            let baseline = config
+                .fans
+                .iter()
+                .filter(|fan| fan.sensors.iter().any(|s| s == &sensor.name))
+                .filter_map(|fan| {
+                    fan.sensor_curves
+                        .iter()
+                        .find(|sc| sc.sensor == sensor.name)
+                        .map(|sc| &sc.curve)
+                        .unwrap_or(&fan.curve)
+                        .first()
+                        .map(|pt| f64::from(pt.temp))
+                })
+                .reduce(f64::min)
+                .unwrap_or(40.0);
+            (sensor.name.clone(), baseline)
+        })
+        .collect()
+}
+
 fn sleep_interruptibly(shutdown: &AtomicBool, duration: Duration) {
     let deadline = Instant::now() + duration;
     while !shutdown.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -189,89 +209,87 @@ fn sleep_interruptibly(shutdown: &AtomicBool, duration: Duration) {
 }
 
 fn control_tick(
-    config: &Config,
-    sensors: &mut [(Sensor, DerivativeTracker, Option<f64>)],
+    sensors: &[Sensor],
     fans: &mut [Fan],
-    managed_fans: &mut [ManagedFan],
+    engine: &mut ControlEngine,
+    dt_secs: f64,
     thermal_system: &mut ThermalSystem,
     shared_state: &Arc<Mutex<crate::ipc_server::DaemonState>>,
 ) -> Result<()> {
     anyhow::ensure!(
-        fans.len() == managed_fans.len(),
+        fans.len() == engine.config().fans.len(),
         "fan controller state is inconsistent"
     );
-    let mut sensor_temps: HashMap<String, f64> = HashMap::new();
-    let mut sensor_derivatives: HashMap<String, f64> = HashMap::new();
-    let mut parked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut readings: HashMap<String, SensorReading> = HashMap::with_capacity(sensors.len());
 
-    for (sensor, tracker, held) in sensors.iter_mut() {
+    for sensor in sensors {
         if sensor.is_parked() {
-            // Restart the derivative window so a resumed GPU is not compared
-            // against readings from before it slept.
-            *tracker = DerivativeTracker::new(config.derivative.window_size);
-            *held = None;
-            parked.insert(sensor.name.clone());
+            readings.insert(
+                sensor.name.clone(),
+                SensorReading {
+                    temp_c: None,
+                    parked: true,
+                },
+            );
             continue;
         }
         match sensor.read_temp_c() {
             Ok(temp) if temp > 0.0 && temp <= 150.0 => {
-                tracker.push(temp);
-                let dt = tracker.dt_per_second();
-                *held = Some(hold(*held, temp, config.hysteresis));
-                sensor_temps.insert(sensor.name.clone(), held.unwrap_or(temp));
-                sensor_derivatives.insert(sensor.name.clone(), dt);
+                readings.insert(
+                    sensor.name.clone(),
+                    SensorReading {
+                        temp_c: Some(temp),
+                        parked: false,
+                    },
+                );
             }
             Ok(temp) => {
                 tracing::warn!(sensor = %sensor.name, temp, "sensor reading is outside 0<temp<=150C");
+                readings.insert(
+                    sensor.name.clone(),
+                    SensorReading {
+                        temp_c: None,
+                        parked: false,
+                    },
+                );
             }
             Err(e) => {
                 tracing::warn!(sensor = %sensor.name, error = %e, "failed to read sensor");
+                readings.insert(
+                    sensor.name.clone(),
+                    SensorReading {
+                        temp_c: None,
+                        parked: false,
+                    },
+                );
             }
         }
     }
 
-    let mut status_fans = Vec::new();
+    let output = engine.step(&TickInput {
+        dt_secs,
+        readings: &readings,
+    });
 
-    for (fan, mf) in fans.iter_mut().zip(managed_fans.iter_mut()) {
-        let fan_config = &config.fans[mf.config_idx];
-        let readings = linked_sensor_maxima(
-            &fan_config.sensors,
-            &sensor_temps,
-            &sensor_derivatives,
-            &parked,
-        );
-
-        let (base_pwm, boost, target_pwm) = if let Some((max_temp, max_dt)) = readings {
-            let base_pwm = base_pwm(fan_config, &sensor_temps, &parked);
-            mf.derivative_boost = next_boost(
-                mf.derivative_boost,
-                max_temp,
-                max_dt,
-                base_pwm,
-                &config.derivative,
-            );
-            let boost = mf.derivative_boost.round() as i16;
-            let target_pwm = (base_pwm as i16 + boost).clamp(0, 255) as u8;
-            (base_pwm, boost, target_pwm)
-        } else {
-            mf.derivative_boost = 0.0;
+    let mut status_fans = Vec::with_capacity(fans.len());
+    for (fan, fan_out) in fans.iter_mut().zip(output.fans.iter()) {
+        if fan_out.fail_safe {
             tracing::error!(
                 fan = %fan.name,
                 "linked sensor unavailable; commanding fail-safe PWM"
             );
-            (u8::MAX, 0, u8::MAX)
-        };
+        }
 
-        fan.write_pwm(target_pwm)
+        fan.write_pwm(fan_out.target_pwm)
             .with_context(|| format!("failed to write PWM for fan '{}'", fan.name))?;
         let actual_pwm = fan
             .read_pwm()
             .with_context(|| format!("failed to verify PWM for fan '{}'", fan.name))?;
         anyhow::ensure!(
-            actual_pwm == target_pwm,
+            actual_pwm == fan_out.target_pwm,
             "fan '{}': requested PWM {}, read back {}",
             fan.name,
-            target_pwm,
+            fan_out.target_pwm,
             actual_pwm
         );
 
@@ -281,21 +299,27 @@ fn control_tick(
             name: fan.name.clone(),
             pwm: actual_pwm,
             rpm,
-            base_pwm,
-            boost_applied: boost,
+            base_pwm: fan_out.base_pwm,
+            boost_applied: fan_out.boost_applied,
         });
     }
 
-    // Update thermal integral tracking
-    thermal_system.update(&sensor_temps);
-
-    // Build IPC state
-    let status_sensors: Vec<ipc::SensorStatus> = sensors
+    let effective_temps: HashMap<String, f64> = output
+        .sensors
         .iter()
-        .map(|(sensor, tracker, _)| ipc::SensorStatus {
-            name: sensor.name.clone(),
-            temp_c: tracker.latest_temp().unwrap_or(0.0),
-            dt_per_sec: tracker.dt_per_second(),
+        .filter_map(|s| s.effective_temp_c.map(|t| (s.name.clone(), t)))
+        .collect();
+    thermal_system.update(&effective_temps);
+
+    let status_sensors: Vec<ipc::SensorStatus> = output
+        .sensors
+        .iter()
+        .map(|s| ipc::SensorStatus {
+            name: s.name.clone(),
+            temp_c: s.raw_temp_c.unwrap_or(0.0),
+            dt_per_sec: s.dt_per_sec,
+            effective_temp_c: s.effective_temp_c,
+            emergency: s.emergency,
         })
         .collect();
 
@@ -313,6 +337,10 @@ fn control_tick(
             })
             .collect(),
         load_profiles: Vec::new(),
+        fan_curves: Vec::new(),
+        idle_baselines: Vec::new(),
+        power_couplings: Vec::new(),
+        speed_sweeps: Vec::new(),
     };
 
     if let Ok(mut state) = shared_state.lock() {
@@ -324,89 +352,6 @@ fn control_tick(
     }
 
     Ok(())
-}
-
-/// Temperature the curves see: a falling reading holds the previous value
-/// until it drops more than `hysteresis` °C below it.
-fn hold(held: Option<f64>, temp: f64, hysteresis: u32) -> f64 {
-    match held {
-        Some(h) if temp < h && h - temp <= f64::from(hysteresis) => h,
-        _ => temp,
-    }
-}
-
-/// Highest PWM any active linked sensor asks for through its own curve
-/// (or the fan's default curve); the curve floor when all are parked.
-fn base_pwm(
-    fan: &sc_core::config::FanConfig,
-    temps: &HashMap<String, f64>,
-    parked: &std::collections::HashSet<String>,
-) -> u8 {
-    fan.sensors
-        .iter()
-        .filter(|s| !parked.contains(*s))
-        .filter_map(|s| temps.get(s).map(|&t| fan.sensor_pwm(s, t)))
-        .max()
-        .unwrap_or_else(|| fan.interpolate_pwm(f64::NEG_INFINITY))
-}
-
-/// Derivative boost for the next tick.
-///
-/// Rises with dT/dt above the threshold and decays otherwise; it never
-/// exceeds the headroom above `base_pwm`, and is cleared when every linked
-/// sensor is parked (`max_temp` = −∞), so an idle GPU's fan drops straight
-/// to its floor.
-fn next_boost(
-    boost: f64,
-    max_temp: f64,
-    max_dt: f64,
-    base_pwm: u8,
-    cfg: &sc_core::config::DerivativeConfig,
-) -> f64 {
-    if max_temp == f64::NEG_INFINITY {
-        return 0.0;
-    }
-    let boost = if max_dt > cfg.boost_threshold {
-        boost + max_dt * 5.0
-    } else if max_dt < 0.0 {
-        (boost - cfg.decay_rate).max(0.0)
-    } else {
-        (boost - cfg.decay_rate * 0.5).max(0.0)
-    };
-    boost.min(f64::from(u8::MAX - base_pwm))
-}
-
-/// Hottest temperature and fastest rise across a fan's linked sensors.
-///
-/// `None` (fail-safe) if any active linked sensor is unreadable. Parked
-/// sensors (runtime-suspended GPUs) are skipped; if every linked sensor is
-/// parked the fan idles at its curve floor (temperature −∞, no rise).
-fn linked_sensor_maxima(
-    sensor_names: &[String],
-    temperatures: &HashMap<String, f64>,
-    derivatives: &HashMap<String, f64>,
-    parked: &std::collections::HashSet<String>,
-) -> Option<(f64, f64)> {
-    let mut max_temp = f64::NEG_INFINITY;
-    let mut max_dt = f64::NEG_INFINITY;
-
-    for name in sensor_names {
-        if parked.contains(name) {
-            continue;
-        }
-        let &temp = temperatures.get(name)?;
-        let &dt = derivatives.get(name)?;
-        max_temp = max_temp.max(temp);
-        max_dt = max_dt.max(dt);
-    }
-
-    if max_temp.is_finite() {
-        Some((max_temp, max_dt))
-    } else if !sensor_names.is_empty() && sensor_names.iter().all(|n| parked.contains(n)) {
-        Some((f64::NEG_INFINITY, 0.0))
-    } else {
-        None
-    }
 }
 
 fn init_tracing() {
@@ -430,6 +375,10 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sc_core::config::{
+        AirflowDirection, CurvePoint, DerivativeConfig, FanConfig, FanPosition, FanTopology,
+        SensorConfig, SensorCurve,
+    };
 
     #[test]
     fn poll_sleep_returns_promptly_after_shutdown() {
@@ -446,92 +395,70 @@ mod tests {
     }
 
     #[test]
-    fn linked_sensor_maxima_requires_every_sensor() {
-        let names = vec!["cpu".to_owned(), "gpu".to_owned()];
-        let temperatures = HashMap::from([("cpu".to_owned(), 60.0)]);
-        let derivatives = HashMap::from([("cpu".to_owned(), 1.0)]);
-
-        assert_eq!(
-            linked_sensor_maxima(&names, &temperatures, &derivatives, &Default::default()),
-            None
-        );
-    }
-
-    #[test]
-    fn linked_sensor_maxima_selects_hottest_and_fastest() {
-        let names = vec!["cpu".to_owned(), "gpu".to_owned()];
-        let temperatures = HashMap::from([("cpu".to_owned(), 70.0), ("gpu".to_owned(), 80.0)]);
-        let derivatives = HashMap::from([("cpu".to_owned(), -3.0), ("gpu".to_owned(), 2.0)]);
-
-        // A cooling sensor must not mask one that is heating up.
-        assert_eq!(
-            linked_sensor_maxima(&names, &temperatures, &derivatives, &Default::default()),
-            Some((80.0, 2.0))
-        );
-    }
-
-    #[test]
-    fn hysteresis_holds_small_drops_only() {
-        assert_eq!(hold(None, 80.0, 3), 80.0);
-        assert_eq!(hold(Some(80.0), 78.0, 3), 80.0);
-        assert_eq!(hold(Some(80.0), 76.0, 3), 76.0);
-        assert_eq!(hold(Some(80.0), 85.0, 3), 85.0);
-        assert_eq!(hold(Some(80.0), 79.0, 0), 79.0);
-    }
-
-    #[test]
-    fn each_sensor_drives_its_own_curve() {
-        let point = |temp, pwm| sc_core::config::CurvePoint { temp, pwm };
-        let fan = sc_core::config::FanConfig {
-            name: "front".into(),
-            hwmon: "nct6799".into(),
-            pwm_index: 1,
-            hwmon_instance: None,
-            topology: sc_core::config::FanTopology {
-                position: sc_core::config::FanPosition::Front,
-                direction: sc_core::config::AirflowDirection::Intake,
-                group: None,
+    fn sensor_baselines_prefer_per_sensor_curves() {
+        let cfg = Config {
+            poll_interval_ms: 2000,
+            hysteresis: 0,
+            derivative: DerivativeConfig {
+                enabled: false,
+                window_size: 10,
+                boost_threshold: 2.0,
+                decay_rate: 0.5,
             },
-            sensors: vec!["cpu".into(), "gpu_junction".into()],
-            curve: vec![point(45, 0), point(95, 255)],
-            sensor_curves: vec![sc_core::config::SensorCurve {
-                sensor: "gpu_junction".into(),
-                curve: vec![point(50, 0), point(110, 255)],
+            sensors: vec![
+                SensorConfig {
+                    name: "cpu".into(),
+                    hwmon: "k10temp".into(),
+                    index: 1,
+                    hwmon_instance: None,
+                    smoothing_tau_s: 0.0,
+                    emergency_temp_c: None,
+                },
+                SensorConfig {
+                    name: "gpu_junction".into(),
+                    hwmon: "amdgpu".into(),
+                    index: 2,
+                    hwmon_instance: None,
+                    smoothing_tau_s: 0.0,
+                    emergency_temp_c: None,
+                },
+            ],
+            fans: vec![FanConfig {
+                name: "case".into(),
+                hwmon: "nct6799".into(),
+                pwm_index: 1,
+                hwmon_instance: None,
+                topology: FanTopology {
+                    position: FanPosition::Front,
+                    direction: AirflowDirection::Intake,
+                    group: None,
+                },
+                sensors: vec!["cpu".into(), "gpu_junction".into()],
+                curve: vec![
+                    CurvePoint { temp: 55, pwm: 0 },
+                    CurvePoint { temp: 95, pwm: 255 },
+                ],
+                sensor_curves: vec![SensorCurve {
+                    sensor: "gpu_junction".into(),
+                    curve: vec![
+                        CurvePoint { temp: 65, pwm: 0 },
+                        CurvePoint {
+                            temp: 110,
+                            pwm: 255,
+                        },
+                    ],
+                }],
+                spin_up_dwell_s: 0.0,
+                max_pwm_step_per_sec: 0.0,
+                min_start_pwm: None,
+                min_running_pwm: None,
             }],
+            nvidia: Vec::new(),
+            tuning: Default::default(),
         };
-        let temps = HashMap::from([("cpu".to_owned(), 45.0), ("gpu_junction".to_owned(), 95.0)]);
-        // 95 °C junction is ~75% of its own range, not full speed.
-        assert_eq!(base_pwm(&fan, &temps, &Default::default()), 191);
-        let parked = std::collections::HashSet::from(["cpu".to_owned(), "gpu_junction".to_owned()]);
-        assert_eq!(base_pwm(&fan, &HashMap::new(), &parked), 0);
-    }
 
-    #[test]
-    fn boost_is_capped_and_cleared_when_parked() {
-        let cfg = sc_core::config::DerivativeConfig {
-            window_size: 10,
-            boost_threshold: 2.0,
-            decay_rate: 0.0,
-        };
-        let boost = next_boost(0.0, 70.0, 40.0, 100, &cfg);
-        assert_eq!(boost, 155.0);
-        assert_eq!(next_boost(boost, f64::NEG_INFINITY, 0.0, 0, &cfg), 0.0);
-    }
-
-    #[test]
-    fn parked_gpu_sensors_idle_instead_of_fail_safe() {
-        let names = vec!["cpu".to_owned(), "gpu".to_owned()];
-        let temperatures = HashMap::from([("cpu".to_owned(), 60.0)]);
-        let derivatives = HashMap::from([("cpu".to_owned(), 0.5)]);
-        let gpu_parked = std::collections::HashSet::from(["gpu".to_owned()]);
-
-        assert_eq!(
-            linked_sensor_maxima(&names, &temperatures, &derivatives, &gpu_parked),
-            Some((60.0, 0.5))
-        );
-        let gpu_only = vec!["gpu".to_owned()];
-        let (temp, dt) =
-            linked_sensor_maxima(&gpu_only, &HashMap::new(), &HashMap::new(), &gpu_parked).unwrap();
-        assert!(temp == f64::NEG_INFINITY && dt == 0.0);
+        let baselines: HashMap<_, _> = sensor_baselines_from_config(&cfg).into_iter().collect();
+        assert_eq!(baselines["cpu"], 55.0);
+        assert_eq!(baselines["gpu_junction"], 65.0);
     }
 }
