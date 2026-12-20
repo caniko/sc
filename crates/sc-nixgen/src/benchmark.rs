@@ -1373,9 +1373,8 @@ fn run_speed_sweep(
     levels.dedup();
 
     let mut points = Vec::new();
-    let mut baseline_power: Option<f64> = None;
+    let mut baseline_powers: Vec<f64> = Vec::new();
     let mut baseline_freq: Option<f64> = None;
-
     for &pwm in &levels {
         hw.interrupt.check()?;
         let mut applied_pwm = pwm;
@@ -1399,11 +1398,13 @@ fn run_speed_sweep(
             .zip(power_start)
             .map(|(m, s)| m.as_ref().zip(s).and_then(|(m, s)| m.end(s)))
             .collect();
-        let total_power_w = if !meters.is_empty() && power_vals.iter().all(Option::is_some) {
-            Some(power_vals.iter().flatten().sum::<f64>())
-        } else {
-            None
-        };
+        let device_powers_w: Vec<f64> =
+            if !meters.is_empty() && power_vals.iter().all(Option::is_some) {
+                power_vals.iter().flatten().copied().collect()
+            } else {
+                Vec::new()
+            };
+        let total_power_w = (!device_powers_w.is_empty()).then(|| device_powers_w.iter().sum());
         let mean_freq_mhz = if load == "cpu" {
             read_mean_cpu_freq_mhz()
         } else {
@@ -1443,14 +1444,17 @@ fn run_speed_sweep(
         eprintln!("{}", summary.join(", "));
 
         if pwm == 255 {
-            baseline_power = total_power_w;
+            baseline_powers = device_powers_w.clone();
             baseline_freq = mean_freq_mhz;
         }
 
         let over_temp = exceeds_sweep_temp_ceiling(&temps_c);
-        let severe_power_drop = baseline_power
-            .zip(total_power_w)
-            .is_some_and(|(base, cur)| base > 0.0 && (base - cur) / base > 0.25);
+        let severe_power_drop = !baseline_powers.is_empty()
+            && baseline_powers.len() == device_powers_w.len()
+            && baseline_powers
+                .iter()
+                .zip(&device_powers_w)
+                .any(|(&base, &cur)| base > 0.0 && (base - cur) / base > 0.25);
         let severe_freq_drop = baseline_freq
             .zip(mean_freq_mhz)
             .is_some_and(|(base, cur)| base > 0.0 && (base - cur) / base > 0.15);
@@ -1460,6 +1464,7 @@ fn run_speed_sweep(
             fan_rpms,
             temps_c,
             power_w: total_power_w,
+            device_powers_w,
             mean_freq_mhz,
         });
 
@@ -1510,9 +1515,9 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
                     return false;
                 }
                 if clamped {
-                    match (ref_pt.power_w, pt.power_w) {
-                        (Some(base), Some(cur)) if base > 0.0 => (base - cur) / base <= power_tol,
-                        _ => match (ref_pt.mean_freq_mhz, pt.mean_freq_mhz) {
+                    match power_within_tol(ref_pt, pt, power_tol) {
+                        Some(ok) => ok,
+                        None => match (ref_pt.mean_freq_mhz, pt.mean_freq_mhz) {
                             (Some(base), Some(cur)) if base > 0.0 => {
                                 (base - cur) / base <= freq_tol
                             }
@@ -1529,10 +1534,7 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
                             !quiet_mode || cur_t <= sensor_throttle_c(sensor) - 3.0;
                         within_tol && below_throttle
                     });
-                    let power_ok = match (ref_pt.power_w, pt.power_w) {
-                        (Some(base), Some(cur)) if base > 0.0 => (base - cur) / base <= power_tol,
-                        _ => true,
-                    };
+                    let power_ok = power_within_tol(ref_pt, pt, power_tol).unwrap_or(true);
                     temps_ok && power_ok
                 }
             })
@@ -1543,6 +1545,28 @@ fn select_speed_sweep_knees(points: &[SpeedSweepPoint], noise_sd: f64) -> (Optio
     let strict = select(strict_temp_tol, 0.03, 0.02, false);
     let quiet = select(4.0, 0.06, 0.04, true);
     (strict, quiet)
+}
+
+fn power_within_tol(ref_pt: &SpeedSweepPoint, pt: &SpeedSweepPoint, tol: f64) -> Option<bool> {
+    if !ref_pt.device_powers_w.is_empty() {
+        if pt.device_powers_w.len() != ref_pt.device_powers_w.len() {
+            return Some(false);
+        }
+        let mut checked = false;
+        for (&base, &cur) in ref_pt.device_powers_w.iter().zip(&pt.device_powers_w) {
+            if base > 0.0 {
+                checked = true;
+                if (base - cur) / base > tol {
+                    return Some(false);
+                }
+            }
+        }
+        return checked.then_some(true);
+    }
+    match (ref_pt.power_w, pt.power_w) {
+        (Some(base), Some(cur)) if base > 0.0 => Some((base - cur) / base <= tol),
+        _ => None,
+    }
 }
 
 fn sensor_throttle_c(sensor_name: &str) -> f64 {
@@ -2488,6 +2512,7 @@ mod stats_tests {
             fan_rpms: vec![1000],
             temps_c: std::collections::BTreeMap::from([("cpu".into(), temp)]),
             power_w,
+            device_powers_w: Vec::new(),
             mean_freq_mhz: freq,
         };
         // Clamped at 95 C with neither power nor freq -> must fail closed (None).
@@ -2525,6 +2550,7 @@ mod stats_tests {
             fan_rpms: vec![],
             temps_c: std::collections::BTreeMap::from([("cpu".to_string(), temp)]),
             power_w,
+            device_powers_w: Vec::new(),
             mean_freq_mhz: None,
         };
 
@@ -2534,6 +2560,25 @@ mod stats_tests {
             pt(60, 98.5, Some(100.0)),
             pt(155, 95.5, Some(100.0)),
             pt(255, 95.0, Some(100.0)),
+        ];
+        assert_eq!(select_speed_sweep_knees(&pts, 0.5), (Some(155), Some(155)));
+    }
+
+    #[test]
+    fn multi_gpu_sweep_rejects_single_device_power_throttling() {
+        let mk = |pwm: u8, powers: Vec<f64>| SpeedSweepPoint {
+            pwm,
+            fan_rpms: vec![1200],
+            temps_c: std::collections::BTreeMap::from([("gpu".to_string(), 99.0)]),
+            power_w: Some(powers.iter().sum()),
+            device_powers_w: powers,
+            mean_freq_mhz: None,
+        };
+        // Aggregate drop is only 2.73% (330 W -> 321 W), but GPU 1 dropped 30% (30 W -> 21 W).
+        let pts = vec![
+            mk(60, vec![300.0, 21.0]),
+            mk(155, vec![298.0, 29.5]),
+            mk(255, vec![300.0, 30.0]),
         ];
         assert_eq!(select_speed_sweep_knees(&pts, 0.5), (Some(155), Some(155)));
     }

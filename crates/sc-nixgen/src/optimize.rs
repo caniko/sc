@@ -907,6 +907,7 @@ mod tests {
                 fan_rpms: vec![2100, 1500],
                 temps_c: std::collections::BTreeMap::from([("cpu".into(), 94.5)]),
                 power_w: Some(200.0),
+                device_powers_w: vec![200.0],
                 mean_freq_mhz: Some(5100.0),
             }],
             knee_pwm: Some(155),

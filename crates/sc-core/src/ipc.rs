@@ -123,6 +123,10 @@ pub struct SpeedSweepPoint {
     pub temps_c: std::collections::BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_w: Option<f64>,
+    /// Per-device power readings (W) in meter order so multi-GPU sweeps never
+    /// mask single-device throttling inside an aggregate sum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_powers_w: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_freq_mhz: Option<f64>,
 }

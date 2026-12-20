@@ -190,6 +190,29 @@ fn print_human(report: &CombinedReport, opts: &AnalysisOptions) {
                 );
             }
         }
+
+        if !t.tach_only_fans.is_empty() {
+            println!("\nObserved Tach-Only Fans (PWM unavailable):");
+            println!(
+                "  {:<24} {:>7} {:>7} {:>7} {:>7} {:>12}",
+                "Fan", "MinRPM", "p50RPM", "MaxRPM", "Stop%", "StartStop/h"
+            );
+            for f in &t.tach_only_fans {
+                let fmt_rpm = |r: Option<u32>| {
+                    r.map(|v| format!("{v:>7}"))
+                        .unwrap_or_else(|| format!("{:>7}", "n/a"))
+                };
+                println!(
+                    "  {:<24} {} {} {} {:>6.1}% {:>12.1}",
+                    f.name,
+                    fmt_rpm(f.min_rpm),
+                    fmt_rpm(f.p50_rpm),
+                    fmt_rpm(f.max_rpm),
+                    f.pct_stopped,
+                    f.start_stop_transitions_per_hour
+                );
+            }
+        }
     }
 
     for sim in &report.simulations {

@@ -464,6 +464,10 @@ fn step_fan(
                     next = 0.0;
                 }
             }
+        } else if let Some(mr) = min_run {
+            if next > 0.0 && next < f64::from(mr) {
+                next = f64::from(mr);
+            }
         }
 
         state.smoothed_pwm = Some(next);
@@ -1132,5 +1136,45 @@ mod tests {
             readings: &r54,
         });
         assert_eq!(t2.fans[0].target_pwm, 35);
+    }
+
+    #[test]
+    fn upward_slew_from_zero_enforces_min_running_floor_without_start_pwm() {
+        let cpu = base_sensor("cpu");
+        let mut fan = base_fan("fan", vec!["cpu"], vec![point(50, 0), point(100, 200)]);
+        fan.max_pwm_step_per_sec = 4.0;
+        fan.min_start_pwm = None;
+        fan.min_running_pwm = Some(35);
+
+        let mut engine =
+            ControlEngine::new(make_config(vec![cpu], vec![fan], 0, quiet_derivative()));
+
+        let r50 = reading(50.0);
+        assert_eq!(
+            engine
+                .step(&TickInput {
+                    dt_secs: 1.0,
+                    readings: &r50
+                })
+                .fans[0]
+                .target_pwm,
+            0
+        );
+
+        // Curve demands 40 PWM (60 C). Restarting from 0 with slew=4 PWM/s must
+        // jump directly to min_running_pwm=35 instead of outputting 4, 8, 12...
+        let r60 = reading(60.0);
+        let t1 = engine.step(&TickInput {
+            dt_secs: 1.0,
+            readings: &r60,
+        });
+        assert_eq!(t1.fans[0].target_pwm, 35);
+
+        // Next 1 s tick slews smoothly above the running floor: 35 + 4 = 39.
+        let t2 = engine.step(&TickInput {
+            dt_secs: 1.0,
+            readings: &r60,
+        });
+        assert_eq!(t2.fans[0].target_pwm, 39);
     }
 }

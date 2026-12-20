@@ -120,12 +120,28 @@ pub struct FanBehaviorAnalysis {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TachFanAnalysis {
+    pub name: String,
+    pub samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rpm: Option<u32>,
+    pub pct_stopped: f64,
+    pub start_stop_transitions_per_hour: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceReport {
     pub duration_s: f64,
     pub sample_count: usize,
     pub sensors: Vec<SensorAnalysis>,
     pub thermal_mass_pairs: Vec<ThermalMassPair>,
     pub fans: Vec<FanBehaviorAnalysis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tach_only_fans: Vec<TachFanAnalysis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +248,7 @@ pub fn analyze_trace(
     let thermal_mass_pairs = compute_thermal_mass_pairs(&sensor_names, samples);
 
     let mut fans = Vec::new();
+    let mut tach_only_fans = Vec::new();
     for name in &fan_names {
         let pwm_series: Vec<(f64, u8)> = samples
             .iter()
@@ -242,13 +259,20 @@ pub fn analyze_trace(
                     .map(|p| (s.elapsed_s, p))
             })
             .collect();
+        let rpm_series: Vec<(f64, u32)> = samples
+            .iter()
+            .filter_map(|s| {
+                s.fans
+                    .get(name)
+                    .and_then(|f| f.rpm)
+                    .map(|r| (s.elapsed_s, r))
+            })
+            .collect();
         if pwm_series.is_empty() {
+            tach_only_fans.push(summarize_tach_only_fan(name, &rpm_series, duration_s));
             continue;
         }
-        let rpms: Vec<u32> = samples
-            .iter()
-            .filter_map(|s| s.fans.get(name).and_then(|f| f.rpm))
-            .collect();
+        let rpms: Vec<u32> = rpm_series.iter().map(|&(_, r)| r).collect();
         let summary =
             summarize_fan_series(name, &pwm_series, &rpms, duration_s, nominal_step_s, opts);
         // Skip empty headers (0 RPM even while driven at PWM >= 128), while keeping
@@ -265,6 +289,7 @@ pub fn analyze_trace(
         sensors,
         thermal_mass_pairs,
         fans,
+        tach_only_fans,
     })
 }
 
@@ -662,6 +687,46 @@ fn summarize_fan_series(
         loud_episodes,
         loud_buckets,
         short_burst_loud_pct,
+    }
+}
+
+fn summarize_tach_only_fan(
+    name: &str,
+    rpm_series: &[(f64, u32)],
+    duration_s: f64,
+) -> TachFanAnalysis {
+    if rpm_series.is_empty() {
+        return TachFanAnalysis {
+            name: name.to_owned(),
+            samples: 0,
+            min_rpm: None,
+            p50_rpm: None,
+            max_rpm: None,
+            pct_stopped: 0.0,
+            start_stop_transitions_per_hour: 0.0,
+        };
+    }
+    let n = rpm_series.len();
+    let mut sorted_rpm: Vec<u32> = rpm_series.iter().map(|&(_, r)| r).collect();
+    sorted_rpm.sort_unstable();
+    let stopped = rpm_series.iter().filter(|&&(_, r)| r == 0).count();
+    let transitions = rpm_series
+        .windows(2)
+        .filter(|w| (w[0].1 == 0) != (w[1].1 == 0))
+        .count();
+    let start_stop_transitions_per_hour = if duration_s > 0.0 {
+        transitions as f64 * 3600.0 / duration_s
+    } else {
+        0.0
+    };
+    TachFanAnalysis {
+        name: name.to_owned(),
+        samples: n,
+        min_rpm: sorted_rpm.first().copied(),
+        p50_rpm: Some(sorted_rpm[n / 2]),
+        max_rpm: sorted_rpm.last().copied(),
+        pct_stopped: 100.0 * stopped as f64 / n as f64,
+        start_stop_transitions_per_hour,
     }
 }
 
@@ -1162,5 +1227,42 @@ mod tests {
             assert_eq!(sim.fans[0].fail_safe_ticks, samples.len());
             assert_eq!(sim.fans[0].behavior.min_pwm, 255);
         }
+    }
+
+    #[test]
+    fn analyze_trace_retains_tach_only_fans_with_stop_start_stats() {
+        let samples: Vec<TraceSample> = [0u32, 0, 1100, 1150, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, rpm)| TraceSample {
+                elapsed_s: (i * 10) as f64,
+                unix_s: 1_700_000_000.0 + (i * 10) as f64,
+                temps_c: BTreeMap::from([("cpu".into(), 55.0)]),
+                parked_sensors: Vec::new(),
+                fans: BTreeMap::from([(
+                    "asusec_cpu_opt".into(),
+                    TraceFanSample {
+                        pwm: None,
+                        rpm: Some(rpm),
+                        enable: None,
+                    },
+                )]),
+                power_w: BTreeMap::new(),
+                load_avg_1m: None,
+                cpu_util_pct: None,
+            })
+            .collect();
+
+        let report = analyze_trace(None, &samples, &AnalysisOptions::default()).unwrap();
+        assert!(report.fans.is_empty());
+        assert_eq!(report.tach_only_fans.len(), 1);
+        let tach = &report.tach_only_fans[0];
+        assert_eq!(tach.name, "asusec_cpu_opt");
+        assert_eq!(tach.samples, 5);
+        assert_eq!(tach.min_rpm, Some(0));
+        assert_eq!(tach.max_rpm, Some(1150));
+        assert!((tach.pct_stopped - 60.0).abs() < 1e-6);
+        // 2 start/stop transitions over 40 s = 180/h.
+        assert!((tach.start_stop_transitions_per_hour - 180.0).abs() < 1e-6);
     }
 }
