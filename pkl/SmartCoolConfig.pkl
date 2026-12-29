@@ -78,6 +78,12 @@ sensors: Listing<SensorConfig> = new {}
 fans: Listing<FanConfig> = new {}
 nvidia: Listing<NvidiaGpu> = new {}
 tuning: TuningConfig = new {}
-/// °C a falling sensor reading must drop below its held value before fan
-/// curves follow it down.
+/// Hysteresis band (°C) for all hwmon profiles. Fan curves immediately follow
+/// rises above the held peak and drops that exceed the band below it.
+/// For drops less than or equal to the band, curves accept the current
+/// filtered temperature after 10 accumulated seconds below the peak,
+/// including rebounds that stay below it. This cap on stale peaks is shorter
+/// than typical rise dwell. It neither cancels accrued dwell nor guarantees
+/// that fans stop 10 seconds after a raw temperature drop.
+/// Emergency release depends on temperature, not the timer.
 hysteresis: UInt = 0
