@@ -14,6 +14,9 @@ const NOMINAL_DERIVATIVE_GAIN_PER_SEC: f64 = 2.5;
 /// without having returned all the way to the fan's quiet floor.
 const RISE_GATE_CLOSE_COOLING_SECS: f64 = 5.0;
 
+/// Maximum time to hold a filtered temperature above an in-band drop.
+const HYSTERESIS_HOLD_SECS: f64 = 10.0;
+
 /// Duration (seconds) to hold a stopped fan at `min_start_pwm` when starting
 /// out of 0 RPM.
 const KICKSTART_HOLD_SECS: f64 = 2.0;
@@ -138,7 +141,36 @@ struct SensorState {
     derivative: DerivativeWindow,
     filtered: Option<f64>,
     held: Option<f64>,
+    hold_elapsed_s: f64,
+    hold_roundoff_s: f64,
     emergency: bool,
+}
+
+impl SensorState {
+    fn hold(&mut self, temp: f64, hysteresis: u32, dt: f64) -> f64 {
+        if let Some(h) = self
+            .held
+            .filter(|&h| hysteresis > 0 && temp < h && h - temp <= f64::from(hysteresis))
+        {
+            // Count from the first falling tick, even across rebounds below h.
+            if dt.is_finite() && dt > 0.0 {
+                // Kahan summation keeps fractional polls (e.g. 50 × 0.2 s)
+                // from delaying expiry by a full tick.
+                let corrected = dt - self.hold_roundoff_s;
+                let elapsed = self.hold_elapsed_s + corrected;
+                self.hold_roundoff_s = (elapsed - self.hold_elapsed_s) - corrected;
+                self.hold_elapsed_s = elapsed;
+            }
+            if self.hold_elapsed_s < HYSTERESIS_HOLD_SECS {
+                return h;
+            }
+        }
+
+        self.held = Some(temp);
+        self.hold_elapsed_s = 0.0;
+        self.hold_roundoff_s = 0.0;
+        temp
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +201,8 @@ impl ControlEngine {
                 derivative: DerivativeWindow::new(config.derivative.window_size),
                 filtered: None,
                 held: None,
+                hold_elapsed_s: 0.0,
+                hold_roundoff_s: 0.0,
                 emergency: false,
             })
             .collect();
@@ -223,6 +257,8 @@ impl ControlEngine {
                 state.derivative.clear();
                 state.filtered = None;
                 state.held = None;
+                state.hold_elapsed_s = 0.0;
+                state.hold_roundoff_s = 0.0;
                 state.emergency = false;
                 parked_set.insert(cfg.name.clone());
                 sensor_outputs.push(SensorTickOutput {
@@ -267,8 +303,7 @@ impl ControlEngine {
                 };
                 state.filtered = Some(filtered_val);
 
-                let held_val = hold(state.held, filtered_val, self.config.hysteresis);
-                state.held = Some(held_val);
+                let held_val = state.hold(filtered_val, self.config.hysteresis, dt);
 
                 let effective = if state.emergency {
                     emergencies.insert(cfg.name.clone());
@@ -511,15 +546,6 @@ fn step_fan(
     }
 }
 
-/// Temperature the curves see: a falling reading holds the previous value
-/// until it drops more than `hysteresis` °C below it.
-pub(crate) fn hold(held: Option<f64>, temp: f64, hysteresis: u32) -> f64 {
-    match held {
-        Some(h) if temp < h && h - temp <= f64::from(hysteresis) => h,
-        _ => temp,
-    }
-}
-
 /// Highest PWM any active linked sensor asks for through its own curve
 /// (or the fan's default curve); the curve floor when all are parked.
 pub(crate) fn base_pwm(
@@ -746,11 +772,26 @@ mod tests {
 
     #[test]
     fn hysteresis_holds_small_drops_only() {
-        assert_eq!(hold(None, 80.0, 3), 80.0);
-        assert_eq!(hold(Some(80.0), 78.0, 3), 80.0);
-        assert_eq!(hold(Some(80.0), 76.0, 3), 76.0);
-        assert_eq!(hold(Some(80.0), 85.0, 3), 85.0);
-        assert_eq!(hold(Some(80.0), 79.0, 0), 79.0);
+        for (hysteresis, temp, expected) in [
+            (3, 78.0, 80.0),
+            (3, 76.0, 76.0),
+            (3, 85.0, 85.0),
+            (0, 79.0, 79.0),
+        ] {
+            let mut engine = ControlEngine::new(make_config(
+                vec![base_sensor("cpu")],
+                vec![],
+                hysteresis,
+                quiet_derivative(),
+            ));
+            for (raw, effective) in [(80.0, 80.0), (temp, expected)] {
+                let out = engine.step(&TickInput {
+                    dt_secs: 2.0,
+                    readings: &reading(raw),
+                });
+                assert_eq!(out.sensors[0].effective_temp_c, Some(effective));
+            }
+        }
     }
 
     #[test]
@@ -771,6 +812,275 @@ mod tests {
     }
 
     // ─── Quiet-hold & safety behavior tests ──────────────────────────────────
+
+    fn cpu_tick(engine: &mut ControlEngine, temp: f64, dt_secs: f64) -> TickOutput {
+        engine.step(&TickInput {
+            dt_secs,
+            readings: &reading(temp),
+        })
+    }
+
+    fn unsmoothed_engine(hysteresis: u32) -> ControlEngine {
+        let mut cpu = base_sensor("cpu");
+        cpu.emergency_temp_c = Some(95.5);
+        let mut fan = base_fan("fan", vec!["cpu"], vec![point(50, 0), point(95, 255)]);
+        fan.spin_up_dwell_s = 25.0;
+        fan.max_pwm_step_per_sec = 5.0;
+        ControlEngine::new(make_config(
+            vec![cpu],
+            vec![fan],
+            hysteresis,
+            quiet_derivative(),
+        ))
+    }
+
+    fn assert_effective(engine: &mut ControlEngine, raw: f64, dt: f64, expected: f64) {
+        let out = cpu_tick(engine, raw, dt);
+        assert_eq!(
+            out.sensors[0].effective_temp_c,
+            Some(expected),
+            "{raw} C, dt={dt}"
+        );
+    }
+
+    #[test]
+    fn hold_counts_partial_rebounds_and_only_elapsed_time() {
+        let mut engine = unsmoothed_engine(5);
+        assert_effective(&mut engine, 80.0, 1.0, 80.0);
+        assert_effective(&mut engine, 75.0, 4.0, 80.0);
+        assert_effective(&mut engine, 78.0, 5.5, 80.0);
+        assert_effective(&mut engine, 75.0, 0.5, 75.0);
+
+        assert_effective(&mut engine, 74.0, 9.5, 75.0);
+        assert_effective(&mut engine, 74.0, 0.0, 75.0);
+        assert_effective(&mut engine, 74.0, 0.25, 75.0);
+        assert_effective(&mut engine, 74.0, 0.25, 74.0);
+    }
+
+    #[test]
+    fn hold_expires_on_the_fiftieth_200ms_tick() {
+        let mut engine = unsmoothed_engine(5);
+        assert_effective(&mut engine, 80.0, 0.2, 80.0);
+        for _ in 1..50 {
+            assert_effective(&mut engine, 75.0, 0.2, 80.0);
+        }
+        assert_effective(&mut engine, 75.0, 0.2, 75.0);
+    }
+
+    #[test]
+    fn matching_or_exceeding_peak_restarts_hold() {
+        for peak in [80.0, 81.0] {
+            let mut engine = unsmoothed_engine(5);
+            assert_effective(&mut engine, 80.0, 1.0, 80.0);
+            assert_effective(&mut engine, 75.0, 8.0, 80.0);
+            assert_effective(&mut engine, peak, 1.0, peak);
+            assert_effective(&mut engine, 78.0, 2.0, peak);
+            assert_effective(&mut engine, 78.0, 8.0, 78.0);
+        }
+    }
+
+    #[test]
+    fn hold_releases_on_large_drop_zero_band_or_long_tick() {
+        for (band, raw, dt) in [(5, 74.9, 1.0), (0, 79.9, 1.0), (5, 75.0, 10.5)] {
+            let mut engine = unsmoothed_engine(band);
+            assert_effective(&mut engine, 80.0, 1.0, 80.0);
+            assert_effective(&mut engine, raw, dt, raw);
+        }
+    }
+
+    fn cputin_engine() -> ControlEngine {
+        let mut cpu = base_sensor("cpu");
+        cpu.smoothing_tau_s = 6.0;
+        let case_fan = |name, pwm_index, start, run| FanConfig {
+            pwm_index,
+            min_start_pwm: Some(start),
+            min_running_pwm: Some(run),
+            spin_up_dwell_s: 25.0,
+            max_pwm_step_per_sec: 5.0,
+            ..base_fan(name, vec!["cpu"], vec![point(58, 0), point(64, 65)])
+        };
+        let cpu_fan = FanConfig {
+            pwm_index: 2,
+            min_start_pwm: Some(55),
+            min_running_pwm: Some(40),
+            spin_up_dwell_s: 12.0,
+            max_pwm_step_per_sec: 8.0,
+            ..base_fan(
+                "fan2",
+                vec!["cpu"],
+                vec![point(48, 50), point(56, 80), point(64, 130)],
+            )
+        };
+        let fans = vec![
+            case_fan("fan1", 1, 60, 50),
+            cpu_fan,
+            case_fan("fan3", 3, 55, 35),
+        ];
+        ControlEngine::new(make_config(vec![cpu], fans, 5, quiet_derivative()))
+    }
+
+    fn cputin_tick(engine: &mut ControlEngine, temp: f64, dt: f64) -> TickOutput {
+        let out = cpu_tick(engine, temp, dt);
+        assert!(!out.sensors[0].emergency);
+        for fan in &out.fans {
+            assert!(!fan.fail_safe && !fan.emergency_bypass, "{fan:?}");
+        }
+        out
+    }
+
+    fn targets(out: &TickOutput) -> [u8; 3] {
+        std::array::from_fn(|i| out.fans[i].target_pwm)
+    }
+
+    #[test]
+    fn cputin_startup_plateau_releases_to_filtered_temperature() {
+        let mut engine = cputin_engine();
+        for expected in [[60, 111, 55], [60, 111, 55], [55, 111, 50]] {
+            let out = cputin_tick(&mut engine, 61.0, 1.0);
+            assert_eq!(out.fans[0].desired_pwm, 50);
+            assert_eq!(out.fans[2].desired_pwm, 35);
+            assert_eq!(targets(&out), expected);
+        }
+
+        let mut steady = cputin_engine();
+        for second in 1..=37 {
+            let out = cputin_tick(&mut engine, 56.5, 1.0);
+            let baseline = cputin_tick(&mut steady, 56.5, 1.0);
+            assert_eq!(targets(&baseline), [0, 83, 0]);
+            let sensor = &out.sensors[0];
+            if second < 10 {
+                assert_eq!(sensor.effective_temp_c, Some(61.0), "cool second {second}");
+                if second >= 3 {
+                    assert_eq!(targets(&out), [50, 111, 35]);
+                }
+            } else if second == 10 {
+                // Closed-form EWMA after ten seconds at the cooler input.
+                let expected = 56.5 + 4.5 * (-10.0_f64 / 6.0).exp();
+                assert!((sensor.filtered_temp_c.unwrap() - expected).abs() < 1e-12);
+                assert_eq!(sensor.raw_temp_c, Some(56.5));
+                assert_eq!(sensor.effective_temp_c, sensor.filtered_temp_c);
+                for fan in [&out.fans[0], &out.fans[2]] {
+                    assert_eq!((fan.base_pwm, fan.desired_pwm, fan.target_pwm), (0, 0, 0));
+                }
+                assert_eq!(out.fans[1].base_pwm, 88);
+                assert_eq!(out.fans[1].desired_pwm, 88);
+                assert_eq!(out.fans[1].target_pwm, 103); // 111 - 8 PWM/s
+            } else if second >= 30 {
+                assert_eq!(targets(&out), targets(&baseline), "cool second {second}");
+            }
+        }
+    }
+
+    #[test]
+    fn cputin_short_burst_never_starts_case_fans() {
+        let mut engine = cputin_engine();
+        assert_eq!(targets(&cputin_tick(&mut engine, 56.5, 2.0)), [0, 83, 0]);
+        for tick in 1..=22 {
+            let temp = if tick <= 2 { 61.0 } else { 56.5 };
+            let out = cputin_tick(&mut engine, temp, 2.0);
+            for fan in [&out.fans[0], &out.fans[2]] {
+                assert_eq!(fan.target_pwm, 0, "burst/recovery tick {tick}: {fan:?}");
+                if tick == 2 {
+                    assert!(fan.desired_pwm > 0 && fan.dwell_holding);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cputin_sustained_heat_opens_dwell_then_returns_to_quiet() {
+        let mut engine = cputin_engine();
+        assert_eq!(targets(&cputin_tick(&mut engine, 56.5, 2.0)), [0, 83, 0]);
+        for tick in 1..=30 {
+            let out = cputin_tick(&mut engine, 61.0, 2.0);
+            assert_eq!(out.fans[1].dwell_holding, tick < 6, "CPU tick {tick}");
+            // Case demand starts on tick 2; 24 s is short of the 25 s dwell.
+            for fan in [&out.fans[0], &out.fans[2]] {
+                assert_eq!(fan.dwell_holding, (2..=13).contains(&tick), "tick {tick}");
+                if tick <= 13 {
+                    assert_eq!(fan.target_pwm, 0);
+                }
+            }
+            if tick == 14 {
+                assert_eq!(out.fans[0].target_pwm, 60);
+                assert_eq!(out.fans[2].target_pwm, 55);
+            }
+            if tick == 30 {
+                assert_eq!(targets(&out), [50, 111, 35]);
+            }
+        }
+        for tick in 1..=20 {
+            let out = cputin_tick(&mut engine, 56.5, 2.0);
+            if tick >= 15 {
+                assert_eq!(targets(&out), [0, 83, 0], "cool tick {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn fail_safe_freezes_hold_until_valid_readings_resume() {
+        for temp_c in [None, Some(f64::NAN)] {
+            let mut engine = unsmoothed_engine(5);
+            assert_effective(&mut engine, 80.0, 1.0, 80.0);
+            assert_effective(&mut engine, 75.0, 8.0, 80.0);
+            let invalid = SensorReading {
+                temp_c,
+                parked: false,
+            };
+            let out = engine.step(&TickInput {
+                dt_secs: 3.0,
+                readings: &HashMap::from([("cpu".into(), invalid)]),
+            });
+            let fan = &out.fans[0];
+            assert!(fan.fail_safe && !fan.emergency_bypass);
+            assert_eq!(fan.target_pwm, 255);
+            let resumed = cpu_tick(&mut engine, 75.0, 1.0);
+            assert!(!resumed.fans[0].fail_safe);
+            assert_eq!(resumed.sensors[0].effective_temp_c, Some(80.0));
+            assert_effective(&mut engine, 75.0, 1.0, 75.0);
+        }
+    }
+
+    #[test]
+    fn park_discards_held_peak() {
+        let mut engine = unsmoothed_engine(5);
+        assert_effective(&mut engine, 80.0, 1.0, 80.0);
+        assert_effective(&mut engine, 75.0, 8.0, 80.0);
+        let parked = SensorReading {
+            temp_c: None,
+            parked: true,
+        };
+        let out = engine.step(&TickInput {
+            dt_secs: 1.0,
+            readings: &HashMap::from([("cpu".into(), parked)]),
+        });
+        assert!(out.sensors[0].parked);
+        assert_eq!(out.sensors[0].effective_temp_c, None);
+        assert!(!out.fans[0].fail_safe);
+        assert_effective(&mut engine, 76.0, 1.0, 76.0);
+        assert_effective(&mut engine, 75.0, 2.0, 76.0);
+    }
+
+    #[test]
+    fn emergency_outlasts_hold_until_raw_below_release_threshold() {
+        let mut engine = unsmoothed_engine(5);
+        assert_effective(&mut engine, 80.0, 1.0, 80.0);
+        let hot = cpu_tick(&mut engine, 95.5, 1.0);
+        assert!(hot.sensors[0].emergency && hot.fans[0].emergency_bypass);
+        assert_eq!(hot.fans[0].target_pwm, 255);
+        for second in 1..=11 {
+            let out = cpu_tick(&mut engine, 90.5, 1.0);
+            assert!(out.sensors[0].emergency && out.fans[0].emergency_bypass);
+            assert!(!out.fans[0].fail_safe);
+            let effective = if second < 10 { 95.5 } else { 90.5 };
+            assert_eq!(out.sensors[0].effective_temp_c, Some(effective));
+            assert_eq!(out.fans[0].target_pwm, out.fans[0].desired_pwm);
+        }
+        let clear = cpu_tick(&mut engine, 90.4, 1.0);
+        assert_eq!(clear.sensors[0].effective_temp_c, Some(90.5));
+        assert!(!clear.sensors[0].emergency && !clear.fans[0].emergency_bypass);
+        assert!(!clear.fans[0].fail_safe);
+    }
 
     #[test]
     fn zen5_25s_burst_suppression_engages_ewma_and_dwell() {

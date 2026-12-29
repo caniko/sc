@@ -15,9 +15,14 @@ pub struct Config {
     pub nvidia: Vec<crate::nvidia::NvidiaGpu>,
     #[serde(default)]
     pub tuning: TuningConfig,
-    /// °C a falling sensor reading must drop below its held value before
-    /// fan curves follow it down, so sensor noise (e.g. spiky Zen Tctl)
-    /// does not hunt the fans. 0 follows every reading.
+    /// Hysteresis band in °C for all hwmon profiles. The default (0) follows
+    /// every reading. Rises to or above the held temperature and drops larger
+    /// than the band take effect immediately. For drops smaller than or equal
+    /// to the band, fan curves hold the previous temperature for up to 10
+    /// accumulated seconds, then use the current filtered temperature.
+    ///
+    /// Emergency mode has no timeout. It ends only when the raw temperature
+    /// is strictly below `limit - hysteresis`.
     #[serde(default)]
     pub hysteresis: u32,
 }

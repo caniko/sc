@@ -12,7 +12,18 @@ Top-level fields:
 - `fans`: PWM fan definitions. At least one is required unless only `nvidia` is configured.
 - `nvidia`: optional list of NVIDIA GPUs driven through NVML (see below).
 - `tuning`: accepted for backward compatibility but ignored.
-- `hysteresis`: optional, in degrees C (default `0`). Fan curves follow a falling reading only when it drops more than this amount below its held value. Rises apply immediately. `sc-nixgen` writes `0` during detection, preserves the input when generating without usable tuning data, and writes at least `3` when generating with tuning data.
+- `hysteresis`: optional, in degrees C (default `0`). In all hwmon profiles,
+  fan curves immediately follow rises above the held peak and drops more
+  than this amount below it. For drops less than or equal to the band,
+  curves accept the current filtered temperature after 10 accumulated
+  seconds below the peak. A rebound below the peak still counts toward the hold.
+  Emergency release depends on temperature, not the timer.
+  The 10-second cap limits how long curves retain a stale peak. It is shorter
+  than the rise dwell on typical profiles. It neither cancels accrued dwell
+  nor guarantees that fans stop 10 seconds after a raw temperature drop.
+  NVML uses the separate `nvidia[].hysteresis` setting.
+  `sc-nixgen` writes `0` during detection, preserves the input when generating
+  without usable tuning data, and writes at least `3` when generating with tuning data.
 
 `derivative` fields:
 
