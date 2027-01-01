@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 760 120" width="760" height="120" role="img" aria-labelledby="title">
+  <title id="title">SmartCool</title>
+  <g id="wordmark" transform="translate(7 10)" fill="#112d53" fill-rule="evenodd">
+    <path d="M0 77 19 67C23 77 31 82 43 82 53 82 59 78 59 72 59 65 51 63 36 60 17 56 3 49 3 30 3 11 19-2 41-2 60-2 73 6 80 20L61 30Q55 18 40 18C31 18 25 22 25 28 25 34 31 37 47 40 68 44 82 51 82 70 82 90 66 102 42 102 21 102 6 93 0 77Z"/>
+    <path transform="translate(92)" d="M0 100V24H20V34Q27 22 43 22 59 22 66 36 75 22 92 22C110 22 120 34 120 54V100H98V58Q98 42 85 42C76 42 71 49 71 59V100H49V58Q49 42 36 42C27 42 22 49 22 59V100Z"/>
+    <path transform="translate(221)" d="M0 62C0 38 16 22 36 22Q52 22 60 34V24H81V100H60V90Q52 102 36 102C16 102 0 86 0 62ZM22 62C22 74 30 82 41 82S60 74 60 62 52 42 41 42 22 50 22 62Z"/>
+    <path transform="translate(315)" d="M0 100V24H21V39Q28 21 50 23V45C31 43 22 51 22 69V100Z"/>
+    <path transform="translate(372)" d="M11 43H0V24H11V8L33 0V24H53V43H33V70Q33 84 53 80V99C24 106 11 97 11 72Z"/>
+    <g fill="#1976d4">
+      <path transform="translate(436)" d="M98 22 79 33Q70 19 53 19C35 19 23 32 23 50S35 81 53 81Q70 81 79 67L98 78Q83 102 53 102C22 102 0 80 0 50S22-2 53-2Q83-2 98 22Z"/>
+      <path id="bowl" transform="translate(540)" d="M0 62C0 39 17 22 41 22S82 39 82 62 65 102 41 102 0 85 0 62ZM22 62C22 74 30 82 41 82S60 74 60 62 52 42 41 42 22 50 22 62Z"/>
+      <use xlink:href="#bowl" x="91"/>
+      <path transform="translate(724)" d="M0 100V4L22-4V100Z"/>
+    </g>
+  </g>
+</svg>
