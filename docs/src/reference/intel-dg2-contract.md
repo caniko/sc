@@ -113,13 +113,13 @@ ends in LF. Bracket writes, state reads and observations with epoch reads;
 require the same device, an unchanged epoch and the expected state before
 crediting a result. An unknown state or unreadable epoch is never success.
 
-| Driver state | Strongest claim from that state alone |
-| --- | --- |
-| `stock_default` | Initial driver state only. No observation of stock behavior. |
-| `submitted_unverified` | `SubmittedUnverified`, not proof of which curve is running. |
-| `stock_requested` | `StockRequested`, not proof of restoration. |
-| `recovery_required` | `RecoveryRequired`, even after process restart. |
-| `invalidated` | `Invalidated`. Discard prior evidence. |
+| Driver state           | Strongest claim from that state alone                        |
+| ---------------------- | ------------------------------------------------------------ |
+| `stock_default`        | Initial driver state only. No observation of stock behavior. |
+| `submitted_unverified` | `SubmittedUnverified`, not proof of which curve is running.  |
+| `stock_requested`      | `StockRequested`, not proof of restoration.                  |
+| `recovery_required`    | `RecoveryRequired`, even after process restart.              |
+| `invalidated`          | `Invalidated`. Discard prior evidence.                       |
 
 `Unqualified` means activation lacks evidence. `Prepared` means a complete
 validated request, not a write. Only a complete write with matching driver
@@ -192,12 +192,12 @@ without opening a device. It cannot verify the live PCI identity.
 provenance and errors without inventing missing readings or an active table.
 Return failure on denied activation, lock contention or uncertain writes.
 
-| Command | Contract |
-| --- | --- |
-| `status` | Read-only discovery, telemetry and provenance. |
-| `validate` | Check eligibility and the entire curve without writing. |
-| `apply` | Submit once for attended use. It is not a persistent supervisor. |
-| `stock` | Explicit recovery. Require the active DG2 target and lock, but not a valid curve, qualification or sensor readings. |
+| Command     | Contract                                                                                                                               |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`    | Read-only discovery, telemetry and provenance.                                                                                         |
+| `validate`  | Check eligibility and the entire curve without writing.                                                                                |
+| `apply`     | Submit once for attended use. It is not a persistent supervisor.                                                                       |
+| `stock`     | Explicit recovery. Require the active DG2 target and lock, but not a valid curve, qualification or sensor readings.                    |
 | `supervise` | Validate, submit and keep monitoring. Signal readiness only after successful startup; feed the watchdog from the running control loop. |
 
 All writers, including the qualification harness, must hold the same
