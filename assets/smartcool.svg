@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">SmartCool — blue dragon curled around a snowflake</title>
+  <g id="dragon" fill="#112d53" stroke-linejoin="round" stroke-linecap="round">
+    <path id="body" d="M168 269C254 317 259 398 163 411 122 417 90 399 79 375Q92 374 99 365 57 350 46 307 7 348 22 397L45 383C64 463 137 491 217 486Q283 483 324 443 359 392 402 406 444 355 490 388C500 301 453 266 458 215Q389 250 356 313L302 222Z" fill="#2388e8"/>
+    <g id="curl">
+      <path d="M168 269C254 317 259 398 163 411 122 417 90 399 79 375L63 361C94 451 184 459 242 418 308 372 256 301 168 269Z" fill="#dbf8fc"/>
+      <path d="M169 269Q225 293 249 312Q288 295 321 309L301 245Z" fill="#1856af"/>
+      <path d="M243 362Q255 355 270 357 256 346 243 362ZM228 393Q242 387 259 396 246 378 228 393ZM199 417Q210 414 223 424 215 407 199 417Z" fill="#2388e8"/>
+    </g>
+    <g id="wing">
+      <path d="M356 313C314 393 257 501 150 481" fill="none" stroke="#112d53" stroke-width="14"/>
+      <path d="M237 482C359 429 339 332 445 257Q458 293 486 388 444 355 402 406 359 392 324 443Q283 483 237 482Z" fill="#80dcee"/>
+      <path d="M217 480C355 431 331 330 445 257 422 288 410 343 402 406Q390 366 412 305C342 380 347 459 241 484L217 486Z"/>
+    </g>
+    <use xlink:href="#body" stroke="#112d53" stroke-width="14" fill-opacity="0"/>
+    <g id="horns" stroke="#112d53" stroke-width="14" fill="#80dcee">
+      <path d="M117 142C137 104 110 57 77 25 139 41 179 87 182 127Z"/>
+      <path d="M245 110C311 102 371 60 397 22 393 88 350 145 295 155Z"/>
+    </g>
+    <g id="head">
+      <path id="face" d="M75 224Q56 207 66 169 53 155 51 130L90 146Q125 98 203 89L190 56Q227 56 251 84 328 88 334 150 377 150 419 118 400 180 345 195L388 220Q346 242 305 232L324 268Q277 274 246 252C211 275 150 302 114 299Q87 298 74 280C28 271 33 239 75 224Z" fill="#2388e8"/>
+      <path d="M305 166Q351 181 391 148 360 183 305 185Z" fill="#80dcee"/>
+      <path d="M251 84C183 110 133 155 128 222L145 232Q92 219 44 257L75 224 87 198 66 169 51 130 90 146Q125 98 203 89L190 56Q227 56 251 84Z" fill="#80dcee"/>
+      <path d="M211 243C282 221 321 169 296 127Q332 166 293 209L366 220Q318 229 277 220L324 268Q277 274 246 252Z" fill="#1856af"/>
+      <path d="M74 280C129 280 173 238 224 238Q259 238 300 203 271 231 239 248L246 252C211 275 150 302 114 299Q87 298 74 280Z" fill="#dbf8fc"/>
+      <use xlink:href="#face" stroke="#112d53" stroke-width="14" fill-opacity="0"/>
+    </g>
+    <g id="eyes">
+      <path d="M59 150Q109 170 103 211 102 221 70 232 55 223 59 150Z"/>
+      <path d="M73 174Q99 183 91 214 72 213 73 174Z" fill="#72ebdb"/>
+      <path d="M73 171Q77 196 88 203 94 187 86 177Z"/>
+      <circle cx="87" cy="187" r="4" fill="#fff"/>
+      <path d="M163 201C170 157 215 123 260 133 271 135 279 133 284 127 278 189 239 229 185 219Q161 215 163 201Z"/>
+      <path d="M177 199C184 163 221 137 257 147 254 196 210 225 177 202Z" fill="#72ebdb"/>
+      <path d="M195 155Q189 178 209 198 228 170 218 141Z"/>
+      <circle cx="216" cy="159" r="8" fill="#fff"/>
+      <path d="M167 145Q180 119 229 111 195 119 167 145Z"/>
+      <g fill="#80dcee">
+        <circle cx="264" cy="199" r="5"/>
+        <circle cx="277" cy="191" r="3"/>
+        <circle cx="273" cy="208" r="3"/>
+      </g>
+    </g>
+    <g id="muzzle">
+      <path d="M112 251Q109 234 129 234 127 245 112 251ZM63 244Q74 244 74 254 65 254 63 244Z"/>
+      <path d="M46 251C66 286 148 263 190 242Q212 232 224 241C182 239 106 308 49 266Z"/>
+      <path d="M143 267 165 258 156 279Q154 283 151 279Z" fill="#dbf8fc" stroke="#112d53" stroke-width="5"/>
+    </g>
+  </g>
+  <g id="snowflake" transform="translate(154 354)" fill="none" stroke="#2388e8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0-33V33M-8-24 0-17 8-24M-8 24 0 17 8 24"/>
+    <path transform="rotate(60)" d="M0-33V33M-8-24 0-17 8-24M-8 24 0 17 8 24"/>
+    <path transform="rotate(120)" d="M0-33V33M-8-24 0-17 8-24M-8 24 0 17 8 24"/>
+  </g>
+</svg>
