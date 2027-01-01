@@ -50,6 +50,27 @@ actual backend must preserve and restore the complete original table and mode,
 distinguish factory fallback from original-policy restoration, and qualify
 physical response and lifecycle behavior independently.
 
+## Intel DG2: write-only supervision
+
+`smartcool-intel-dg2` uses a separate contract. The i915 kernel driver owns
+the hardware transaction. SmartCool submits a complete curve in whole °C
+and percent to the board's write-only `dg2_fan_table` hwmon attribute.
+It checks the PCI identity, board qualification and live telemetry before
+submitting a custom curve. A shared tach cannot verify both physical fans.
+
+`dg2_fan_table_state` reports driver state, not the table. A complete write
+and matching state on the same device within one `dg2_fan_reset_epoch`
+establish `SubmittedUnverified` for a curve or `StockRequested` for `stock`.
+Only fresh, attributable measurements after settling in that epoch can
+establish `ResponseObserved` or `StockObserved`. Neither observation proves
+which table firmware accepted. DG2 never reports `FirmwareReported`.
+
+S3 resume and GPU or GT reset invalidate prior observations. Rediscover the
+device and revalidate before submitting again. An epoch change alone does
+not prove stock cooling. An uncertain write leaves `RecoveryRequired`
+across restarts and wakeups. Never replay it blindly. Requesting stock
+does not restore a saved custom curve.
+
 ## Telemetry
 
 `sc-hwmon` treats `i915` and `xe` inputs as GPU observations: runtime status

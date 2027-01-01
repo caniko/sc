@@ -5,6 +5,7 @@
 //! leaves the temperature unchanged and lowers clocks instead. Package power
 //! exposes that throttling.
 
+use sc_hwmon::GpuRuntime;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,7 +13,7 @@ pub enum PowerMeter {
     /// Cumulative energy counter in µJ (RAPL), wrapping at `max_uj`.
     Energy { path: PathBuf, max_uj: u64 },
     /// Firmware-averaged power in µW (hwmon `power1_average`/`power1_input`).
-    Average { path: PathBuf },
+    Average { path: PathBuf, runtime: GpuRuntime },
 }
 
 /// Reading taken at the start of a sampling window.
@@ -41,22 +42,28 @@ impl PowerMeter {
 
     /// GPU board power from the GPU's hwmon directory.
     pub fn hwmon(dir: &Path) -> Option<Self> {
+        let chip = std::fs::read_to_string(dir.join("name")).ok()?;
+        let runtime = GpuRuntime::new(chip.trim(), dir);
+        if runtime.blocked() {
+            return None;
+        }
         ["power1_average", "power1_input"]
             .iter()
             .map(|f| dir.join(f))
             .find(|p| read_u64(p).is_some())
-            .map(|path| Self::Average { path })
+            .map(|path| Self::Average { path, runtime })
     }
 
     pub fn label(&self) -> String {
         match self {
-            Self::Energy { path, .. } | Self::Average { path } => path.display().to_string(),
+            Self::Energy { path, .. } | Self::Average { path, .. } => path.display().to_string(),
         }
     }
 
     pub fn begin(&self) -> Option<PowerStart> {
         let path = match self {
-            Self::Energy { path, .. } | Self::Average { path } => path,
+            Self::Average { runtime, .. } if runtime.blocked() => return None,
+            Self::Energy { path, .. } | Self::Average { path, .. } => path,
         };
         Some(PowerStart {
             at: Instant::now(),
@@ -72,7 +79,10 @@ impl PowerMeter {
                 let secs = start.at.elapsed().as_secs_f64();
                 (secs > 0.0).then(|| energy_delta_uj(start.value, now, *max_uj) as f64 / 1e6 / secs)
             }
-            Self::Average { path } => {
+            Self::Average { path, runtime } => {
+                if runtime.blocked() {
+                    return None;
+                }
                 let now = read_u64(path)?;
                 Some((start.value + now) as f64 / 2.0 / 1e6)
             }
@@ -98,6 +108,25 @@ fn read_u64(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intel_meter_rechecks_pm_at_both_ends_of_a_window() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hw = dir.path();
+        std::fs::create_dir_all(hw.join("device/power"))?;
+        std::fs::write(hw.join("name"), "xe")?;
+        std::fs::write(hw.join("power1_input"), "5000000")?;
+        let status = hw.join("device/power/runtime_status");
+        assert!(PowerMeter::hwmon(hw).is_none());
+        std::fs::write(&status, "active")?;
+        let meter = PowerMeter::hwmon(hw).unwrap();
+        let start = meter.begin().unwrap();
+        std::fs::write(&status, "suspended")?;
+        assert_eq!(meter.end(start), None);
+        std::fs::remove_file(status)?;
+        assert!(meter.begin().is_none());
+        Ok(())
+    }
 
     #[test]
     fn energy_counter_wraps() {

@@ -4,6 +4,7 @@ pub mod asusd_config;
 pub mod config;
 pub mod control;
 pub mod firmware_curve;
+pub mod intel_dg2;
 pub mod ipc;
 pub mod nvidia;
 pub mod quiet;

@@ -52,12 +52,17 @@ hardware-facing, so a wrong write can leave a machine without cooling.
   fan curves; acoustic observation and guarded learning.
 - A NixOS module exposed as `nixosModules.default`, with an independent
   `services.smartcool.asusd` option.
+- `smartcool-intel-dg2` supervises the kernel-owned, write-only fan table
+  of a board-qualified Intel DG2 GPU. `services.smartcool.intelDg2` runs
+  independently of the manual daemon, so thinkfan can keep control of CPU
+  and case fans. It requires an `sc` package with `intel-dg2 supervise`
+  and an i915 driver that exposes `dg2_fan_table`.
 
 ## Non-goals
 
-- It does not expose Intel GPU control. The README states this directly; Intel
-  i915/Xe support is monitoring only, and it skips input reads when runtime PM
-  is inactive or unknown.
+- Direct userspace BAR0/MMIO access is out of scope. Outside the qualified
+  i915 DG2 interface, Intel i915/Xe support is monitoring only. SmartCool
+  skips sensor reads when runtime PM is inactive or unknown.
 - It does not claim calibrated loudness. Acoustic results are relative digital
   levels for a fixed capture setup.
 - It does not pick safe thermal limits for a host; the firmware-table contract

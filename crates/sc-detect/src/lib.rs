@@ -15,7 +15,7 @@ const MAX_TEMP_INDEX: u32 = 16;
 const MAX_PWM_INDEX: u32 = 8;
 
 const CPU_CHIPS: &[&str] = &["k10temp", "coretemp", "zenpower"];
-const GPU_CHIPS: &[&str] = &["amdgpu", "nvidia", "nouveau"];
+const GPU_CHIPS: &[&str] = &["amdgpu", "nvidia", "nouveau", "i915", "xe"];
 const EC_PREFIXES: &[&str] = &["nct6", "it8", "w83", "f71", "asus"];
 
 // ─── Public Types ────────────────────────────────────────────────────────────
@@ -174,6 +174,9 @@ pub fn discover_sensors(chips: &[HwmonChip], include_ec: bool) -> Result<Vec<Det
                 continue;
             }
 
+            if !can_read_inputs(chip) {
+                continue;
+            }
             let millidegrees = match read_sysfs_i64(&input_path) {
                 Some(v) => v,
                 None => {
@@ -221,9 +224,11 @@ pub fn discover_fans(chips: &[HwmonChip]) -> Result<Vec<DetectedFan>> {
     let mut fans = Vec::new();
     let mut fan_counter = 0usize;
 
+    // Tach-only GPUs do not change another card's PWM eligibility or fan name.
     let gpu_chip_count = chips
         .iter()
         .filter(|c| c.class == ChipClass::GpuTemp)
+        .filter(|c| (1..=MAX_PWM_INDEX).any(|i| c.path.join(format!("pwm{i}")).exists()))
         .count();
     let mut gpu_fan_index = 0u32;
 
@@ -245,7 +250,11 @@ pub fn discover_fans(chips: &[HwmonChip]) -> Result<Vec<DetectedFan>> {
             }
 
             let rpm_path = chip.path.join(format!("fan{}_input", pwm_index));
-            let current_rpm = read_sysfs_i64(&rpm_path).map(|v| v as u32);
+            let current_rpm = if can_read_inputs(chip) {
+                read_sysfs_i64(&rpm_path).map(|v| v as u32)
+            } else {
+                None
+            };
 
             let is_multi_gpu = chip.class == ChipClass::GpuTemp && gpu_chip_count > 1;
 
@@ -273,6 +282,12 @@ pub fn discover_fans(chips: &[HwmonChip]) -> Result<Vec<DetectedFan>> {
     }
 
     Ok(fans)
+}
+
+fn can_read_inputs(chip: &HwmonChip) -> bool {
+    !matches!(chip.name.as_str(), "i915" | "xe")
+        || fs::read_to_string(chip.path.join("device/power/runtime_status"))
+            .is_ok_and(|s| s.trim() == "active")
 }
 
 // ─── Internal Helpers ────────────────────────────────────────────────────────
@@ -382,6 +397,65 @@ mod tests {
         assert_eq!(classify_chip("asus_wmi_sensors"), ChipClass::MotherboardEc);
         assert_eq!(classify_chip("acpitz"), ChipClass::Other);
         assert_eq!(classify_chip("iwlwifi_1"), ChipClass::Other);
+    }
+
+    #[test]
+    fn classify_intel_gpu_chips() {
+        assert_eq!(classify_chip("i915"), ChipClass::GpuTemp);
+        assert_eq!(classify_chip("xe"), ChipClass::GpuTemp);
+    }
+
+    #[test]
+    fn intel_discovery_gates_inputs_and_preserves_a_pwm_only_gpu() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("sc-detect-intel-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let mut chips = [
+            HwmonChip {
+                name: "amdgpu".into(),
+                path: root.join("hwmon0"),
+                class: classify_chip("amdgpu"),
+            },
+            HwmonChip {
+                name: "i915".into(),
+                path: root.join("hwmon1"),
+                class: classify_chip("i915"),
+            },
+        ];
+        fs::create_dir(&chips[0].path)?;
+        fs::write(chips[0].path.join("pwm1"), "128")?;
+        let intel = &chips[1].path;
+        fs::create_dir_all(intel.join("device/power"))?;
+        fs::write(intel.join("fan1_input"), "960")?;
+        fs::write(intel.join("temp1_input"), "45000")?;
+        let status = intel.join("device/power/runtime_status");
+        for name in ["i915", "xe"] {
+            chips[1].name = name.into();
+            chips[1].class = classify_chip(name);
+            assert!(discover_sensors(&chips, false)?.is_empty());
+            for state in ["suspended", "unsupported", "error", "resuming"] {
+                fs::write(&status, state)?;
+                assert!(discover_sensors(&chips, false)?.is_empty());
+            }
+            fs::write(&status, "active\n")?;
+            let sensors = discover_sensors(&chips, false)?;
+            assert_eq!(sensors.len(), 1);
+            assert_eq!(sensors[0].hwmon_chip, name);
+            assert_eq!(sensors[0].current_temp_c, 45.0);
+            let fans = discover_fans(&chips)?;
+            assert_eq!(fans.len(), 1);
+            assert_eq!(fans[0].hwmon_chip, "amdgpu");
+            assert_eq!(fans[0].auto_name, "gpu_fan");
+            assert_eq!(fans[0].current_rpm, None);
+            let pwm = chips[1].path.join("pwm1");
+            fs::write(&pwm, "128")?;
+            assert_eq!(discover_fans(&chips[1..])?[0].current_rpm, Some(960));
+            fs::write(&status, "suspended")?;
+            assert_eq!(discover_fans(&chips[1..])?[0].current_rpm, None);
+            fs::remove_file(pwm)?;
+            fs::remove_file(&status)?;
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

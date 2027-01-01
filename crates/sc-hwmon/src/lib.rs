@@ -1,4 +1,5 @@
 pub mod fan;
+pub mod intel_dg2;
 #[cfg(feature = "nvidia")]
 pub mod nvidia;
 pub mod sensor;
@@ -11,6 +12,31 @@ use std::path::{Path, PathBuf};
 /// hwmon chips that belong to runtime-PM-managed GPUs.
 pub fn is_gpu_chip(name: &str) -> bool {
     matches!(name, "amdgpu" | "nvidia" | "nouveau" | "i915" | "xe")
+}
+
+/// Keep the status path, not the discovery-time power state. Intel inputs
+/// require positive evidence of active runtime PM on each sample.
+#[derive(Clone)]
+pub struct GpuRuntime {
+    status: PathBuf,
+    require_active: bool,
+}
+
+impl GpuRuntime {
+    pub fn new(chip: &str, dir: &Path) -> Self {
+        Self {
+            status: dir.join("device/power/runtime_status"),
+            require_active: matches!(chip, "i915" | "xe"),
+        }
+    }
+
+    pub fn blocked(&self) -> bool {
+        match fs::read_to_string(&self.status) {
+            Ok(status) if self.require_active => status.trim() != "active",
+            Ok(status) => matches!(status.trim(), "suspended" | "suspending"),
+            Err(_) => self.require_active,
+        }
+    }
 }
 
 /// Find all sysfs hwmon directories matching a chip name.

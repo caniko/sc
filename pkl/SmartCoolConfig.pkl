@@ -72,11 +72,28 @@ class NvidiaGpu {
   fans: Listing<NvidiaFan>
 }
 
+class IntelDg2CurvePoint {
+  temp_c: UInt8(isBetween(0, 120))
+  percent: UInt8(isBetween(0, 100))
+}
+
+/// Independent of the manual daemon. Board-specific limits require qualification.
+class IntelDg2Config {
+  pci_bdf: String
+  qualification_path: String
+  curve: Listing<IntelDg2CurvePoint>(length.isBetween(1, 9))
+  poll_interval_ms: UInt(isBetween(500, 10000))
+  overheat_temp_c: UInt8(isBetween(1, 95))
+  stall_debounce_secs: UInt(this >= 5)
+  restore_stock_on_stop: Boolean = true
+}
+
 poll_interval_ms: UInt
 derivative: DerivativeConfig
 sensors: Listing<SensorConfig> = new {}
 fans: Listing<FanConfig> = new {}
 nvidia: Listing<NvidiaGpu> = new {}
+intel_dg2: IntelDg2Config? = null
 tuning: TuningConfig = new {}
 /// Hysteresis band (°C) for all hwmon profiles. Fan curves immediately follow
 /// rises above the held peak and drops that exceed the band below it.
@@ -87,3 +104,12 @@ tuning: TuningConfig = new {}
 /// that fans stop 10 seconds after a raw temperature drop.
 /// Emergency release depends on temperature, not the timer.
 hysteresis: UInt = 0
+
+// DG2-only configurations do not need the manual daemon's poll interval
+// or derivative settings. Keep those required for every daemon target.
+output {
+  value =
+    if (sensors.isEmpty && fans.isEmpty && nvidia.isEmpty)
+      new Dynamic { intel_dg2 = module.intel_dg2 }
+    else module
+}
