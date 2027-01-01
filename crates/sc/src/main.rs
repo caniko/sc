@@ -3,6 +3,7 @@ mod analyze;
 mod asusd;
 mod controller;
 mod display;
+mod intel_dg2;
 mod ipc_server;
 mod nvidia;
 mod observe;
@@ -51,6 +52,11 @@ enum Command {
         #[command(subcommand)]
         command: asusd::Command,
     },
+    /// Inspect or supervise a board-qualified i915 DG2 fan table
+    IntelDg2 {
+        #[command(subcommand)]
+        command: intel_dg2::Command,
+    },
     /// Inspect or identify NVIDIA GPU fans through NVML
     Nvidia {
         #[command(subcommand)]
@@ -89,6 +95,29 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Asusd { command } => asusd::run(command),
+        Command::IntelDg2 { command } => intel_dg2::run(command, acoustic::interrupt),
         Command::Nvidia { command } => nvidia::run(command),
+    }
+}
+
+#[cfg(test)]
+mod intel_dg2_cli {
+    use super::*;
+
+    #[test]
+    fn service_and_attended_commands_require_a_target() {
+        for action in ["status", "validate", "apply", "stock", "supervise"] {
+            let args = ["sc", "intel-dg2", action];
+            assert!(Cli::try_parse_from(args).is_err());
+            let command = args
+                .into_iter()
+                .chain(["--config", "/etc/smartcool/intel-dg2.pkl"]);
+            assert!(Cli::try_parse_from(command.clone()).is_ok());
+            assert!(Cli::try_parse_from(command.clone().chain(["--json"])).is_ok());
+            assert_eq!(
+                Cli::try_parse_from(command.chain(["--offline"])).is_ok(),
+                action == "validate"
+            );
+        }
     }
 }

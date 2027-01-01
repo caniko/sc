@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -32,6 +32,71 @@ pub struct Config {
 /// because serde ignores the removed keys.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TuningConfig {}
+
+// Serde's struct derive also accepts positional arrays. DG2 records must
+// name every field, especially the evidence authorizing a zero duty. Keep
+// the normal missing/duplicate/unknown field checks without buffering a map.
+macro_rules! dg2_record {
+    ($(#[$attr:meta])* pub struct $name:ident {
+        $($(#[$setting:meta])* pub $field:ident: $ty:ty,)*
+    }) => {
+        $(#[$attr])*
+        pub struct $name {
+            $(pub $field: $ty,)*
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                struct Record;
+
+                impl<'de> serde::de::Visitor<'de> for Record {
+                    type Value = $name;
+
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        fmt.write_str(concat!("a ", stringify!($name), " object"))
+                    }
+
+                    fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<$name, M::Error> {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Fields {
+                            $($(#[$setting])* $field: $ty,)*
+                        }
+                        let fields = Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                        Ok($name { $($field: fields.$field,)* })
+                    }
+                }
+
+                de.deserialize_map(Record)
+            }
+        }
+    };
+}
+pub(crate) use dg2_record;
+
+dg2_record! {
+    /// One usable i915 table entry, in whole degrees Celsius and percent.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub struct IntelDg2CurvePoint {
+        pub temp_c: u8,
+        pub percent: u8,
+    }
+}
+
+dg2_record! {
+    /// Separate from the motherboard/NVIDIA daemon's [`Config`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct IntelDg2Config {
+        pub pci_bdf: String,
+        pub qualification_path: PathBuf,
+        pub curve: Vec<IntelDg2CurvePoint>,
+        pub poll_interval_ms: u64,
+        pub overheat_temp_c: u8,
+        pub stall_debounce_secs: u64,
+        #[serde(default = "default_true")]
+        pub restore_stock_on_stop: bool,
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -215,6 +280,43 @@ pub fn load(path: &Path) -> Result<Config> {
         .with_context(|| format!("failed to evaluate Pkl config: {}", path.display()))?;
 
     validate(&config)?;
+    Ok(config)
+}
+
+/// Load standalone DG2 settings or the optional typed `intel_dg2` section.
+/// This checks the static limits, not the board or live device. Stock recovery
+/// needs only the target BDF and must not depend on custom-curve validation.
+pub fn load_intel_dg2_config(path: &Path) -> Result<IntelDg2Config> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Standalone(IntelDg2Config),
+        Section {
+            intel_dg2: IntelDg2Config,
+            pci_bdf: Option<String>,
+        },
+    }
+
+    let input = if path.extension().is_some_and(|ext| ext == "json") {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read DG2 config: {}", path.display()))?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid DG2 JSON config: {}", path.display()))?
+    } else {
+        load_pkl(path)?
+    };
+    let mut config = match input {
+        Input::Standalone(config) => config,
+        Input::Section { intel_dg2, pci_bdf } => {
+            anyhow::ensure!(
+                pci_bdf.is_none(),
+                "ambiguous DG2 target: both pci_bdf and intel_dg2 supplied"
+            );
+            intel_dg2
+        }
+    };
+    config.validate()?;
+    config.pci_bdf.make_ascii_lowercase();
     Ok(config)
 }
 

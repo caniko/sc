@@ -10,7 +10,7 @@ use sc_core::trace::{
     TraceSensorMeta, TRACE_SCHEMA_VERSION,
 };
 use sc_detect::{ChipClass, DetectionResult};
-use sc_hwmon::sensor::Sensor;
+use sc_hwmon::{sensor::Sensor, GpuRuntime};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -51,19 +51,19 @@ struct ReadOnlyFan {
     pwm_path: PathBuf,
     rpm_path: PathBuf,
     enable_path: PathBuf,
-    runtime_status: Option<PathBuf>,
+    runtime: Option<GpuRuntime>,
 }
 
 struct TachOnlyFan {
     name: String,
     rpm_path: PathBuf,
-    runtime_status: Option<PathBuf>,
+    runtime: Option<GpuRuntime>,
 }
 
 struct GpuPowerSource {
     label: String,
     hwmon_dir: PathBuf,
-    runtime_status: PathBuf,
+    runtime: GpuRuntime,
 }
 
 struct RaplMeter {
@@ -161,8 +161,8 @@ pub fn run(args: ObserveArgs) -> Result<()> {
             pwm_path: df.hwmon_path.join(format!("pwm{}", df.pwm_index)),
             rpm_path: df.hwmon_path.join(format!("fan{}_input", df.pwm_index)),
             enable_path: df.hwmon_path.join(format!("pwm{}_enable", df.pwm_index)),
-            runtime_status: sc_hwmon::is_gpu_chip(&df.hwmon_chip)
-                .then(|| df.hwmon_path.join("device/power/runtime_status")),
+            runtime: sc_hwmon::is_gpu_chip(&df.hwmon_chip)
+                .then(|| GpuRuntime::new(&df.hwmon_chip, &df.hwmon_path)),
         });
     }
 
@@ -233,14 +233,12 @@ pub fn run(args: ObserveArgs) -> Result<()> {
         let mut temps_c = BTreeMap::new();
         let mut parked_sensors = Vec::new();
         for sensor in &sensors {
-            if sensor.is_parked() {
-                parked_sensors.push(sensor.name.clone());
-                continue;
-            }
-            if let Ok(t) = sensor.read_temp_c() {
-                if t.is_finite() && (-20.0..=150.0).contains(&t) {
+            match sensor.read_temp_c() {
+                Ok(t) if (-20.0..=150.0).contains(&t) => {
                     temps_c.insert(sensor.name.clone(), t);
                 }
+                Err(_) if sensor.is_parked() => parked_sensors.push(sensor.name.clone()),
+                _ => {}
             }
         }
 
@@ -251,7 +249,7 @@ pub fn run(args: ObserveArgs) -> Result<()> {
             }
         }
         for fan in &tach_only_fans {
-            if fan.runtime_status.as_deref().is_some_and(is_gpu_suspended) {
+            if fan.runtime.as_ref().is_some_and(GpuRuntime::blocked) {
                 continue;
             }
             let rpm = read_u32(&fan.rpm_path);
@@ -270,10 +268,7 @@ pub fn run(args: ObserveArgs) -> Result<()> {
             power_w.insert("cpu".to_owned(), watts);
         }
         for gpu in &gpu_power_sources {
-            if is_gpu_suspended(&gpu.runtime_status) {
-                continue;
-            }
-            if let Some(watts) = read_hwmon_power_w(&gpu.hwmon_dir) {
+            if let Some(watts) = read_hwmon_power_w(gpu) {
                 power_w.insert(gpu.label.clone(), watts);
             }
         }
@@ -330,7 +325,7 @@ fn sleep_interruptibly(shutdown: &AtomicBool, duration: Duration) {
 }
 
 fn sample_pwm_fan(fan: &ReadOnlyFan) -> Option<TraceFanSample> {
-    if fan.runtime_status.as_deref().is_some_and(is_gpu_suspended) {
+    if fan.runtime.as_ref().is_some_and(GpuRuntime::blocked) {
         return None;
     }
     let pwm = read_u8(&fan.pwm_path);
@@ -385,8 +380,7 @@ fn discover_tach_only_fans_in(
             .collect();
         fan_inputs.sort_by_key(|(idx, _)| *idx);
 
-        let runtime_status =
-            sc_hwmon::is_gpu_chip(&chip).then(|| chip_dir.join("device/power/runtime_status"));
+        let runtime = sc_hwmon::is_gpu_chip(&chip).then(|| GpuRuntime::new(&chip, &chip_dir));
         for (index, path) in fan_inputs {
             if known_rpm_paths.contains(&path) {
                 continue;
@@ -410,7 +404,7 @@ fn discover_tach_only_fans_in(
             out.push(TachOnlyFan {
                 name,
                 rpm_path: path,
-                runtime_status: runtime_status.clone(),
+                runtime: runtime.clone(),
             });
         }
     }
@@ -443,22 +437,19 @@ fn discover_gpu_power_sources(
         out.push(GpuPowerSource {
             label,
             hwmon_dir: chip.path.clone(),
-            runtime_status: chip.path.join("device/power/runtime_status"),
+            runtime: GpuRuntime::new(&chip.name, &chip.path),
         });
     }
     out
 }
 
-fn is_gpu_suspended(runtime_status: &Path) -> bool {
-    fs::read_to_string(runtime_status)
-        .ok()
-        .is_some_and(|s| matches!(s.trim(), "suspended" | "suspending"))
-}
-
-fn read_hwmon_power_w(dir: &Path) -> Option<f64> {
+fn read_hwmon_power_w(gpu: &GpuPowerSource) -> Option<f64> {
+    if gpu.runtime.blocked() {
+        return None;
+    }
     ["power1_average", "power1_input"]
         .iter()
-        .map(|f| dir.join(f))
+        .map(|f| gpu.hwmon_dir.join(f))
         .find_map(|p| read_u64(&p))
         .map(|uw| uw as f64 / 1e6)
 }
@@ -600,6 +591,26 @@ mod tests {
     }
 
     #[test]
+    fn intel_power_requires_active_runtime_pm() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hw = dir.path();
+        fs::create_dir_all(hw.join("device/power"))?;
+        fs::write(hw.join("power1_average"), "5300000")?;
+        let gpu = GpuPowerSource {
+            label: "gpu".into(),
+            hwmon_dir: hw.into(),
+            runtime: GpuRuntime::new("i915", hw),
+        };
+        assert_eq!(read_hwmon_power_w(&gpu), None);
+        let status = hw.join("device/power/runtime_status");
+        fs::write(&status, "active")?;
+        assert_eq!(read_hwmon_power_w(&gpu), Some(5.3));
+        fs::write(&status, "resuming")?;
+        assert_eq!(read_hwmon_power_w(&gpu), None);
+        Ok(())
+    }
+
+    #[test]
     fn sample_pwm_fan_skips_suspended_gpu_inputs() {
         let dir = tempfile::tempdir().unwrap();
         let hw = dir.path().join("hwmon0");
@@ -616,7 +627,7 @@ mod tests {
             pwm_path: hw.join("pwm1"),
             rpm_path: hw.join("fan1_input"),
             enable_path: hw.join("pwm1_enable"),
-            runtime_status: Some(runtime_status.clone()),
+            runtime: Some(GpuRuntime::new("amdgpu", &hw)),
         };
         assert!(sample_pwm_fan(&fan).is_none());
 

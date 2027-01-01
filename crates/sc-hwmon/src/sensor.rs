@@ -1,15 +1,14 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-use crate::{find_hwmon_paths, read_sysfs};
+use crate::{find_hwmon_paths, read_sysfs, GpuRuntime};
 
 /// A resolved temperature sensor bound to a sysfs path.
 pub struct Sensor {
     pub name: String,
     /// Path to tempN_input (reads millidegrees Celsius)
     input_path: PathBuf,
-    /// Runtime-PM status file, for GPU chips only.
-    runtime_status: Option<PathBuf>,
+    runtime: Option<GpuRuntime>,
 }
 
 impl Sensor {
@@ -53,7 +52,8 @@ impl Sensor {
 
         Ok(Self {
             name: name.to_string(),
-            runtime_status: runtime_status_path(&hwmon_path),
+            runtime: crate::is_gpu_chip(hwmon_name)
+                .then(|| GpuRuntime::new(hwmon_name, &hwmon_path)),
             input_path,
         })
     }
@@ -69,20 +69,18 @@ impl Sensor {
             input_path.display()
         );
 
+        let chip = std::fs::read_to_string(hwmon_path.join("name"))?;
         Ok(Self {
             name: name.to_string(),
-            runtime_status: runtime_status_path(hwmon_path),
+            runtime: crate::is_gpu_chip(chip.trim())
+                .then(|| GpuRuntime::new(chip.trim(), hwmon_path)),
             input_path,
         })
     }
 
-    /// True while this sensor's GPU is runtime-suspended. A suspended GPU
-    /// produces no heat, and polling it can wake it, so callers skip it.
+    /// Skip suspended GPUs and Intel devices without confirmed active PM.
     pub fn is_parked(&self) -> bool {
-        self.runtime_status
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| matches!(s.trim(), "suspended" | "suspending"))
+        self.runtime.as_ref().is_some_and(GpuRuntime::blocked)
     }
 
     /// The hwmon directory this sensor belongs to.
@@ -92,19 +90,37 @@ impl Sensor {
 
     /// Read the current temperature in degrees Celsius.
     pub fn read_temp_c(&self) -> Result<f64> {
+        anyhow::ensure!(!self.is_parked(), "GPU runtime PM blocks temperature read");
         let millidegrees: i64 = read_sysfs(&self.input_path)?;
         Ok(millidegrees as f64 / 1000.0)
     }
 }
 
-fn runtime_status_path(hwmon_path: &std::path::Path) -> Option<PathBuf> {
-    let chip = std::fs::read_to_string(hwmon_path.join("name")).ok()?;
-    crate::is_gpu_chip(chip.trim()).then(|| hwmon_path.join("device/power/runtime_status"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intel_sensor_rechecks_runtime_pm_after_discovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chip = dir.path();
+        std::fs::create_dir_all(chip.join("device/power"))?;
+        std::fs::write(chip.join("temp1_input"), "45000")?;
+        let status = chip.join("device/power/runtime_status");
+        for name in ["i915", "xe"] {
+            std::fs::write(chip.join("name"), name)?;
+            std::fs::write(&status, "active")?;
+            let sensor = Sensor::from_path("gpu", chip, 1)?;
+            assert_eq!(sensor.read_temp_c()?, 45.0);
+            for state in ["suspended", "resuming", "unsupported"] {
+                std::fs::write(&status, state)?;
+                assert!(sensor.read_temp_c().is_err());
+            }
+            std::fs::remove_file(&status)?;
+            assert!(sensor.read_temp_c().is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn suspended_gpu_sensor_is_parked() {

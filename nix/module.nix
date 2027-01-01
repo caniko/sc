@@ -8,6 +8,7 @@
   # nvidia may arrive through the option or through raw settings.
   useNvidia = cfg.nvidia != [] || (cfg.settings.nvidia or []) != [];
   asusdCfg = cfg.asusd;
+  dg2 = cfg.intelDg2.settings;
 
   pklString = value: "\"${builtins.replaceStrings ["\\" "\"" "\n" "\r" "\t"] ["\\\\" "\\\"" "\\n" "\\r" "\\t"] value}\"";
 
@@ -84,6 +85,8 @@
 
   nonDecreasing = values:
     lib.all lib.id (lib.zipListsWith (left: right: left <= right) values (lib.drop 1 values));
+  dg2Endpoint = lib.last dg2.curve;
+
   profileValid = curves: let
     fans = map (curve: curve.fan) curves;
   in
@@ -151,6 +154,52 @@ in {
       '';
     };
 
+    intelDg2 = {
+      enable = lib.mkEnableOption "independent supervision of a board-qualified i915 DG2 fan table";
+      settings.pci_bdf = lib.mkOption {
+        type = lib.types.strMatching "[[:xdigit:]]{4}:[[:xdigit:]]{2}:[01][[:xdigit:]]\\.[0-7]";
+        example = "0000:0b:00.0";
+        description = "Zero-padded PCI address of the qualified DG2 device.";
+      };
+      settings.qualification_path = lib.mkOption {
+        type = lib.types.path;
+        apply = path: "${path}";
+        description = "Path to the board qualification JSON required for supervision.";
+      };
+      settings.curve = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            temp_c = lib.mkOption {
+              type = lib.types.ints.between 0 120;
+              description = "Temperature in whole degrees Celsius.";
+            };
+            percent = lib.mkOption {
+              type = lib.types.ints.between 0 100;
+              description = "Fan speed request in percent, subject to the qualified minimum.";
+            };
+          };
+        });
+        description = "One to nine qualified points ending at 100% by 85 °C.";
+      };
+      settings.poll_interval_ms = lib.mkOption {
+        type = lib.types.ints.between 500 10000;
+        description = "Milliseconds between telemetry samples.";
+      };
+      settings.overheat_temp_c = lib.mkOption {
+        type = lib.types.ints.between 1 95;
+        description = "Temperature in degrees Celsius at which to request stock cooling. Must not be below the final curve point.";
+      };
+      settings.stall_debounce_secs = lib.mkOption {
+        type = lib.types.addCheck lib.types.int (seconds: seconds >= 5);
+        description = "Continuous low-RPM seconds after settling before requesting stock cooling (at least 5).";
+      };
+      settings.restore_stock_on_stop = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Request stock cooling on orderly stop. Emergency fallback is unconditional.";
+      };
+    };
+
     asusd = {
       enable = lib.mkEnableOption "declarative asusd firmware fan curves";
 
@@ -199,6 +248,77 @@ in {
   };
 
   config = lib.mkMerge [
+    (lib.mkIf cfg.intelDg2.enable {
+      assertions = [
+        {
+          assertion = dg2.curve != [] && builtins.length dg2.curve <= 9;
+          message = "services.smartcool.intelDg2.settings.curve requires 1 to 9 points";
+        }
+        {
+          assertion = lib.all lib.id (lib.zipListsWith (a: b: a.temp_c < b.temp_c) dg2.curve (lib.drop 1 dg2.curve));
+          message = "services.smartcool.intelDg2.settings.curve requires strictly increasing temp_c";
+        }
+        {
+          assertion = nonDecreasing (map (point: point.percent) dg2.curve);
+          message = "services.smartcool.intelDg2.settings.curve requires nondecreasing percent";
+        }
+        {
+          assertion = dg2.curve != [] && dg2Endpoint.percent == 100 && dg2Endpoint.temp_c <= 85;
+          message = "services.smartcool.intelDg2.settings.curve must end at 100% by 85 °C";
+        }
+        {
+          assertion = dg2.curve == [] || dg2.overheat_temp_c >= dg2Endpoint.temp_c;
+          message = "services.smartcool.intelDg2.settings.overheat_temp_c must not be below the curve endpoint";
+        }
+      ];
+
+      environment.systemPackages = [cfg.package];
+      environment.etc."smartcool/intel-dg2.pkl".text = pklModule dg2 + "\n";
+      systemd.services.smartcool-intel-dg2 = {
+        description = "Supervise the qualified i915 DG2 fan table";
+        wantedBy = ["multi-user.target"];
+        restartTriggers = [config.environment.etc."smartcool/intel-dg2.pkl".source];
+        serviceConfig = {
+          Type = "notify";
+          NotifyAccess = "main";
+          ExecStart = "${cfg.package}/bin/sc intel-dg2 supervise --config /etc/smartcool/intel-dg2.pkl";
+          Restart = "on-failure";
+          RestartSec = "2s";
+          WatchdogSec = "30s";
+          TimeoutStopSec = "20s";
+          RuntimeDirectory = "smartcool";
+          StateDirectory = "smartcool";
+          RuntimeDirectoryPreserve = "yes";
+
+          # dg2_fan_table is root-owned 0200. Keep hwmon sysfs writable.
+          User = "root";
+          CapabilityBoundingSet = "";
+          NoNewPrivileges = true;
+          PrivateNetwork = true;
+          ProtectHome = true;
+          ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          RestrictSUIDSGID = true;
+        };
+      };
+
+      systemd.services.smartcool-intel-dg2-sleep = {
+        description = "Revalidate an active SmartCool DG2 supervisor after sleep";
+        wantedBy = ["sleep.target"];
+        before = ["sleep.target"];
+        unitConfig = {
+          DefaultDependencies = false;
+          StopWhenUnneeded = true;
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${pkgs.coreutils}/bin/true";
+          ExecStop = "${pkgs.systemd}/bin/systemctl try-restart --no-block smartcool-intel-dg2.service";
+        };
+      };
+    })
+
     (lib.mkIf asusdCfg.quietControl.enable {
       assertions = [
         {
@@ -278,6 +398,8 @@ in {
             Restart = "on-failure";
             RestartSec = "1s";
             RuntimeDirectory = "smartcool";
+            # Stopping the manual daemon must not unlink a live DG2 writer lock.
+            RuntimeDirectoryPreserve = lib.mkIf cfg.intelDg2.enable "yes";
             PrivateNetwork = true;
             WatchdogSec = "${toString (lib.max 10000 ((cfg.settings.poll_interval_ms or 2000) * 3))}ms";
           };

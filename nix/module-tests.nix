@@ -110,6 +110,78 @@
     services.smartcool.settings = basicSystem.config.services.smartcool.settings;
   };
 
+  dg2Point = temp_c: percent: {inherit temp_c percent;};
+  dg2Board = pkgs.writeText "dg2-test-board.json" (builtins.toJSON {
+    schema_version = 1;
+    pci_vendor = 32902;
+    pci_device = 22176;
+    subsys_vendor = 32902;
+    subsys_device = 4128;
+    vbios_or_gsc_id = "fixture";
+    dual_fan_verified = true;
+    shared_tach = true;
+    min_steady_percent = 35;
+    max_hot_temp_c = 85;
+    stall_rpm_threshold = 500;
+    settle_seconds = 10;
+    stock_fallback_verified = true;
+    s3_invalidation_verified = true;
+    reset_invalidation_verified = false;
+    qualified_at_utc = "2026-01-01T00:00:00Z";
+    notes = "Offline module test";
+  });
+  dg2Settings = {
+    pci_bdf = "0000:0b:00.0";
+    qualification_path = dg2Board;
+    poll_interval_ms = 2000;
+    overheat_temp_c = 88;
+    stall_debounce_secs = 15;
+    curve = [(dg2Point 40 35) (dg2Point 60 35) (dg2Point 85 100)];
+  };
+  dg2Cfg =
+    (eval {
+      services.thinkfan.enable = true;
+      services.smartcool.intelDg2.enable = true;
+      services.smartcool.intelDg2.settings = dg2Settings;
+    }).config;
+  dg2Unit = dg2Cfg.systemd.services.smartcool-intel-dg2;
+  dg2Sleep = dg2Cfg.systemd.services.smartcool-intel-dg2-sleep;
+  dg2Rejected = overrides: message:
+    hasFailedAssertion (eval {
+      services.smartcool.intelDg2.enable = true;
+      services.smartcool.intelDg2.settings = dg2Settings // overrides;
+    }) "services.smartcool.intelDg2.settings${message}";
+  dg2ConfigFile =
+    assert nixpkgs.lib.all (check: check.assertion) dg2Cfg.assertions;
+    assert dg2Cfg.services.thinkfan.enable && !(dg2Cfg.systemd.services ? smartcool);
+    assert !(basicCfg.systemd.services ? smartcool-intel-dg2);
+    assert builtins.elem package dg2Cfg.environment.systemPackages;
+    assert !(builtins.elem "thinkfan.service" dg2Unit.conflicts);
+    assert builtins.elem "multi-user.target" dg2Unit.wantedBy;
+    assert dg2Unit.serviceConfig.ExecStart == "${package}/bin/sc intel-dg2 supervise --config /etc/smartcool/intel-dg2.pkl";
+    assert dg2Unit.serviceConfig.Type == "notify" && dg2Unit.serviceConfig.NotifyAccess == "main";
+    assert dg2Unit.serviceConfig.RuntimeDirectoryPreserve == "yes";
+    assert dg2Unit.serviceConfig.CapabilityBoundingSet == "";
+    assert !(dg2Unit.serviceConfig.PrivateDevices or false) && !(dg2Unit.serviceConfig.ProtectKernelTunables or false);
+    assert builtins.elem "sleep.target" dg2Sleep.wantedBy && builtins.elem "sleep.target" dg2Sleep.before;
+    assert !dg2Sleep.unitConfig.DefaultDependencies && dg2Sleep.unitConfig.StopWhenUnneeded;
+    assert dg2Sleep.serviceConfig.Type == "oneshot" && dg2Sleep.serviceConfig.RemainAfterExit;
+    assert nixpkgs.lib.hasSuffix "/bin/true" dg2Sleep.serviceConfig.ExecStart;
+    assert nixpkgs.lib.hasSuffix "/bin/systemctl try-restart --no-block smartcool-intel-dg2.service" dg2Sleep.serviceConfig.ExecStop;
+    assert !(builtins.tryEval
+      (eval {
+        services.smartcool.intelDg2.enable = true;
+        services.smartcool.intelDg2.settings = builtins.removeAttrs dg2Settings ["qualification_path"];
+      }).config.environment.etc."smartcool/intel-dg2.pkl".text).success;
+    assert dg2Rejected {curve = [];} ".curve requires 1 to 9 points";
+    assert dg2Rejected {curve = builtins.genList (i: dg2Point (i + 50) 100) 10;} ".curve requires 1 to 9 points";
+    assert dg2Rejected {curve = [(dg2Point 50 40) (dg2Point 50 100)];} ".curve requires strictly increasing temp_c";
+    assert dg2Rejected {curve = [(dg2Point 40 50) (dg2Point 60 40) (dg2Point 85 100)];} ".curve requires nondecreasing percent";
+    assert dg2Rejected {curve = [(dg2Point 85 99)];} ".curve must end at 100% by 85 °C";
+    assert dg2Rejected {curve = [(dg2Point 86 100)];} ".curve must end at 100% by 85 °C";
+    assert dg2Rejected {overheat_temp_c = 84;} ".overheat_temp_c must not be below the curve endpoint";
+      dg2Cfg.environment.etc."smartcool/intel-dg2.pkl".source;
+
   curve = {
     fan = "CPU";
     temp = [30 40 50 60 70 80 90 100];
@@ -321,6 +393,13 @@ in {
         *"/bin/sc daemon -c /etc/smartcool/config.pkl"*) ;;
         *) exit 1 ;;
       esac
+      pklx eval ${dg2ConfigFile} > "$TMPDIR/dg2.nix"
+      grep -F 'pci_bdf = "0000:0b:00.0"' "$TMPDIR/dg2.nix"
+      grep -F 'qualification_path = "${dg2Board}"' "$TMPDIR/dg2.nix"
+      grep -F 'temp_c = 85' "$TMPDIR/dg2.nix"
+      grep -F 'percent = 100' "$TMPDIR/dg2.nix"
+      grep -F 'restore_stock_on_stop = true' "$TMPDIR/dg2.nix"
+      ${package}/bin/sc intel-dg2 validate --offline --config ${dg2ConfigFile}
       pklx eval ${basicCfg.environment.etc."smartcool/config.pkl".source} > "$TMPDIR/config.nix"
       grep -F 'poll_interval_ms = 2000' "$TMPDIR/config.nix"
       ${package}/bin/sc config --validate ${basicCfg.environment.etc."smartcool/config.pkl".source}
