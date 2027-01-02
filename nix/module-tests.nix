@@ -126,7 +126,7 @@
     settle_seconds = 10;
     stock_fallback_verified = true;
     s3_invalidation_verified = true;
-    reset_invalidation_verified = false;
+    reset_invalidation_verified = true;
     qualified_at_utc = "2026-01-01T00:00:00Z";
     notes = "Offline module test";
   });

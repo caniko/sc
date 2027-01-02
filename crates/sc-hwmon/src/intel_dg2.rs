@@ -60,7 +60,12 @@ impl std::fmt::Display for UncertainWrite {
 
 pub trait Dg2Transport {
     fn identity(&self) -> PciIdentity;
+    /// Binding identity, not stable across driver re-registration.
+    fn hwmon_inode(&self) -> u64;
     fn read_telemetry(&self) -> Result<Dg2Telemetry>;
+    /// Refresh control state and temperature within one poll without consuming
+    /// another pulse delta. Never use the retained tach as a new observation.
+    fn recheck(&self, sample: &Dg2Telemetry) -> Result<Dg2Telemetry>;
     fn write_table(&self, epoch: u64, formatted_table: &str) -> Result<()>;
     fn write_stock(&self, epoch: u64) -> Result<()>;
 }
@@ -208,14 +213,8 @@ impl SysfsDg2Device {
         write_once(&mut file, payload)?;
         self.confirm_epoch(before).context(UncertainWrite)
     }
-}
 
-impl Dg2Transport for SysfsDg2Device {
-    fn identity(&self) -> PciIdentity {
-        self.identity
-    }
-
-    fn read_telemetry(&self) -> Result<Dg2Telemetry> {
+    fn sample(&self, previous: Option<&Dg2Telemetry>) -> Result<Dg2Telemetry> {
         let reset_epoch = self.epoch()?;
         let state = fs::read_to_string(self.hwmon.join(STATE)).context("read DG2 table state")?;
         let kernel_state = KernelDg2State::from(state.strip_suffix('\n').unwrap_or(&state));
@@ -234,14 +233,36 @@ impl Dg2Transport for SysfsDg2Device {
                 .map(|v| v as f64 / 1000.0);
             sample.runtime_active = self.runtime_active();
             if sample.runtime_active {
-                (sample.fan_rpm, sample.tach_eagain) =
-                    tach(fs::read_to_string(self.hwmon.join("fan1_input")));
+                (sample.fan_rpm, sample.tach_eagain) = match previous {
+                    Some(last) if last.reset_epoch == reset_epoch && last.runtime_active => {
+                        (last.fan_rpm, last.tach_eagain)
+                    }
+                    _ => tach(fs::read_to_string(self.hwmon.join("fan1_input"))),
+                };
             } else {
                 sample.package_temp_c = None;
             }
         }
         self.confirm_epoch(reset_epoch)?;
         Ok(sample)
+    }
+}
+
+impl Dg2Transport for SysfsDg2Device {
+    fn identity(&self) -> PciIdentity {
+        self.identity
+    }
+
+    fn hwmon_inode(&self) -> u64 {
+        self.hwmon_inode
+    }
+
+    fn read_telemetry(&self) -> Result<Dg2Telemetry> {
+        self.sample(None)
+    }
+
+    fn recheck(&self, sample: &Dg2Telemetry) -> Result<Dg2Telemetry> {
+        self.sample(Some(sample))
     }
 
     fn write_table(&self, epoch: u64, formatted_table: &str) -> Result<()> {
@@ -335,6 +356,25 @@ mod tests {
             fs::write(hwmon.join(attr), value)?;
         }
         Ok((root, pci, hwmon))
+    }
+
+    #[test]
+    fn submission_rechecks_preserve_pulse_sample_but_refresh_hazards() -> Result<()> {
+        let (root, pci, hwmon) = fixture()?;
+        let device = SysfsDg2Device::open(root.path(), BDF)?;
+        fs::write(hwmon.join("fan1_input"), "1200\n")?;
+        let sample = device.read_telemetry()?;
+        fs::write(hwmon.join("fan1_input"), "0\n")?;
+        fs::write(hwmon.join("temp1_input"), "90000\n")?;
+        fs::write(hwmon.join(STATE), "submitted_unverified\n")?;
+        let checked = device.recheck(&sample)?;
+        assert_eq!(checked.fan_rpm, Some(1200));
+        assert_eq!(checked.package_temp_c, Some(90.0));
+        assert_eq!(checked.kernel_state, KernelDg2State::SubmittedUnverified);
+        assert_eq!(device.read_telemetry()?.fan_rpm, Some(0));
+        fs::write(pci.join("power/runtime_status"), "suspended\n")?;
+        assert!(!device.recheck(&sample)?.runtime_active);
+        Ok(())
     }
 
     #[test]

@@ -180,6 +180,38 @@ impl<'a> Journal<'a> {
         Ok(false)
     }
 
+    // The exclusive lock, not the file's existence, ties this observation to
+    // a live watchdog. A crash or reset drops the lock even without cleanup.
+    fn publish_response(&self, evidence: &Value) -> Result<Lease> {
+        self.check_lease()?;
+        let mut file = tempfile::NamedTempFile::new_in(self.lock.parent().context("runtime")?)?;
+        serde_json::to_writer(&mut file, evidence)?;
+        file.as_file().try_lock()?;
+        Ok(Lease(file.persist(self.lock.with_extension("response"))?))
+    }
+
+    fn response_matches(&self, evidence: &Value) -> Result<bool> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.lock.with_extension("response"))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let observed: Value = serde_json::from_reader(&file)?;
+        if observed != *evidence {
+            return Ok(false);
+        }
+        // Concurrent readers of a stale file must not masquerade as its writer.
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     fn save(path: &Path, record: &Value) -> Result<()> {
         let dir = path.parent().context("missing journal directory")?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -237,7 +269,7 @@ impl<'a> Journal<'a> {
     // Both fsyncs can block long enough for a reset or PM transition.
     fn recheck(&self, device: &impl Dg2Transport, before: &Dg2Telemetry) -> Result<Dg2Telemetry> {
         self.check_lease()?;
-        let current = device.read_telemetry()?;
+        let current = device.recheck(before)?;
         ensure!(
             current.reset_epoch == before.reset_epoch
                 && current.kernel_state == before.kernel_state,
@@ -247,8 +279,13 @@ impl<'a> Journal<'a> {
     }
 }
 
-fn confirm(device: &impl Dg2Transport, epoch: u64, expected: State) -> Result<Dg2Telemetry> {
-    let after = device.read_telemetry()?;
+fn confirm(
+    device: &impl Dg2Transport,
+    before: &Dg2Telemetry,
+    expected: State,
+) -> Result<Dg2Telemetry> {
+    let epoch = before.reset_epoch;
+    let after = device.recheck(before)?;
     ensure!(
         after.reset_epoch == epoch && after.kernel_state == expected,
         "DG2 acknowledgement mismatch: expected {expected:?} at epoch {epoch}, got {:?} at {}",
@@ -279,16 +316,25 @@ fn request_stock(
         "GPU inactive; request stock when active"
     );
     lifecycle.request_stock()?;
-    journal.begin(epoch, "stock")?;
+    // A storage failure must not strand a hot GPU on a custom table. Never
+    // waive the lease, device, epoch, state or runtime checks for this path.
+    let record_error = match journal.begin(epoch, "stock") {
+        Ok(()) => None,
+        Err(e) if trip.is_some() => Some(e),
+        Err(e) => return Err(e),
+    };
     let current = journal.recheck(device, before)?;
     // Once recovery is journaled, even a pre-write refusal can leave the
     // previous custom policy running. Only confirmation clears the record.
     ensure!(current.runtime_active, "GPU inactive during stock request");
     device.write_stock(epoch)?;
-    let after = confirm(device, epoch, State::StockRequested)?;
+    let after = confirm(device, &current, State::StockRequested)?;
     lifecycle.on_stock_requested(epoch)?;
     if let Some(reason) = trip {
         Journal::save(&journal.fault, &json!({"epoch": epoch, "fault": reason}))?;
+        if let Some(error) = record_error {
+            return Err(error).context("emergency stock confirmed but journal failed");
+        }
     } else {
         Journal::clear(&journal.fault)?;
     }
@@ -368,6 +414,15 @@ const RECOVERY: &str =
     "RecoveryRequired: stop supervision and run sc intel-dg2 stock --config <path>";
 const LATCHED: &str = "safety trip latched; inspect cooling and explicitly request stock";
 
+fn response_evidence(
+    config: &IntelDg2Config,
+    board: &BoardQualification,
+    device: &impl Dg2Transport,
+    epoch: u64,
+) -> Value {
+    json!({"config": config, "board": board, "hwmon": device.hwmon_inode(), "epoch": epoch})
+}
+
 pub fn inspect(
     config: &IntelDg2Config,
     journal: &Journal<'_>,
@@ -375,9 +430,12 @@ pub fn inspect(
 ) -> Result<(Value, bool)> {
     let sample = device.read_telemetry()?;
     let mut lifecycle = Dg2Lifecycle::new(sample.reset_epoch);
-    let check = qualify(config).and_then(|q| lifecycle.prepare(config, &q, device.identity()));
+    let check = qualify(config).and_then(|q| {
+        lifecycle.prepare(config, &q, device.identity())?;
+        Ok(q)
+    });
     let pending = journal.blocked()?;
-    let provenance = match sample.kernel_state {
+    let mut provenance = match sample.kernel_state {
         _ if pending => Provenance::RecoveryRequired,
         State::RecoveryRequired | State::Unknown(_) => Provenance::RecoveryRequired,
         State::Invalidated => Provenance::Invalidated,
@@ -393,6 +451,19 @@ pub fn inspect(
         hazard(config, &sample)
     };
     let valid = check.is_ok() && alert.is_none();
+    if let Ok(board) = &check {
+        if valid
+            && provenance == Provenance::SubmittedUnverified
+            && journal.response_matches(&response_evidence(
+                config,
+                board,
+                device,
+                sample.reset_epoch,
+            ))?
+        {
+            provenance = Provenance::ResponseObserved;
+        }
+    }
     let mut result = report(
         journal.bdf,
         device,
@@ -486,7 +557,8 @@ struct Watchdog {
     settle: Duration,
     stall_rpm: u32,
     low: Option<Instant>,
-    spin_up_baseline_c: Option<f64>,
+    spin_up: Option<(f64, BoardQualification)>,
+    response: Option<Lease>,
 }
 
 fn sustained(since: &mut Option<Instant>, bad: bool, now: Instant, delay: Duration) -> bool {
@@ -598,22 +670,22 @@ impl<'a, D: Dg2Transport> Supervisor<'a, D> {
         }
         // Only a stopped, dedicated tach can witness spin-up. A steady
         // nonzero RPM could just as well be the previous policy.
-        if !board.shared_tach && self.sample.fan_rpm == Some(0) {
-            self.watch.spin_up_baseline_c = self.sample.package_temp_c;
-        }
-        self.device.write_table(epoch, &table).context(RECOVERY)?;
-        self.sample = confirm(&self.device, epoch, State::SubmittedUnverified).context(RECOVERY)?;
-        self.lifecycle.on_submit_ok(epoch)?;
-        self.journal.finish()?;
-        self.watch.submitted = Some((self.now)());
         self.watch.settle = Duration::from_secs(board.settle_seconds);
         self.watch.stall_rpm = board.stall_rpm_threshold;
-        // The confirmation is also a fresh sample. Do not ignore a hot GPU
-        // just because the mailbox transaction succeeded.
+        if !board.shared_tach && self.sample.fan_rpm == Some(0) && self.stop.is_some() {
+            self.watch.spin_up = self.sample.package_temp_c.map(|temp| (temp, board));
+        }
+        self.device.write_table(epoch, &table).context(RECOVERY)?;
+        self.sample =
+            confirm(&self.device, &self.sample, State::SubmittedUnverified).context(RECOVERY)?;
+        self.lifecycle.on_submit_ok(epoch)?;
+        self.watch.submitted = Some((self.now)());
+        // Confirmation refreshes temperature and state, not the pulse delta.
+        // A hot GPU must not wait for journal cleanup before falling back.
         if let Some(reason) = hazard(self.config, &self.sample) {
             return self.trip(reason);
         }
-        Ok(())
+        self.journal.finish()
     }
 
     fn trip(&mut self, reason: &'static str) -> Result<()> {
@@ -687,9 +759,11 @@ impl<'a, D: Dg2Transport> Supervisor<'a, D> {
         let Some(submitted) = self.watch.submitted else {
             if !shutting_down {
                 let device = (self.open)()?;
-                let sample = device.read_telemetry()?;
+                let sample = device.recheck(&self.sample)?;
                 ensure!(
-                    device.identity() == self.device.identity() && sample.reset_epoch == epoch,
+                    device.identity() == self.device.identity()
+                        && device.hwmon_inode() == self.device.hwmon_inode()
+                        && sample.reset_epoch == epoch,
                     "DG2 target changed during rediscovery"
                 );
                 self.device = device;
@@ -710,7 +784,7 @@ impl<'a, D: Dg2Transport> Supervisor<'a, D> {
         }
         // Only the first settled sample is attributable. Don't credit a
         // later acceleration under rising load or a fan-stop request.
-        if let Some(before) = self.watch.spin_up_baseline_c.take() {
+        if let Some((before, board)) = self.watch.spin_up.take() {
             let temp = self.sample.package_temp_c.context("missing temperature")?;
             if rpm >= threshold
                 && temp <= before
@@ -721,6 +795,12 @@ impl<'a, D: Dg2Transport> Supervisor<'a, D> {
                     .any(|p| p.percent > 0 && f64::from(p.temp_c) <= temp)
             {
                 self.lifecycle.on_tach_response_observed(epoch)?;
+                self.watch.response = Some(self.journal.publish_response(&response_evidence(
+                    self.config,
+                    &board,
+                    &self.device,
+                    epoch,
+                ))?);
             }
         }
         Ok(())

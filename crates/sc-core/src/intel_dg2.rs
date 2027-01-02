@@ -59,7 +59,8 @@ impl BoardQualification {
         );
         ensure!(self.pci_vendor == 0x8086, "expected an Intel PCI device");
         ensure!(
-            !self.vbios_or_gsc_id.trim().is_empty(),
+            !self.vbios_or_gsc_id.trim().is_empty()
+                && !self.vbios_or_gsc_id.trim().eq_ignore_ascii_case("unknown"),
             "missing firmware ID"
         );
         ensure!(
@@ -71,6 +72,10 @@ impl BoardQualification {
         ensure!(
             self.s3_invalidation_verified,
             "S3 invalidation not verified"
+        );
+        ensure!(
+            self.reset_invalidation_verified,
+            "GPU reset invalidation not verified"
         );
         ensure!(self.min_steady_percent <= 100, "invalid min_steady_percent");
         ensure!(self.max_hot_temp_c <= 120, "invalid max_hot_temp_c");
