@@ -81,7 +81,7 @@ Before every custom submission, including a restart or resume:
    a per-GT sensor, another BDF or a generic PWM backend.
 2. Reject a missing, unreadable, malformed or unsupported qualification.
    Require all fields, `schema_version == 1` and
-   `dual_fan_verified && stock_fallback_verified && s3_invalidation_verified`.
+   `dual_fan_verified && stock_fallback_verified && s3_invalidation_verified && reset_invalidation_verified`.
    Match `pci_vendor`, `pci_device`, `subsys_vendor`, `subsys_device`
    numerically to live `vendor`, `device`, `subsystem_vendor`,
    `subsystem_device`, respectively. Missing identity is not a match.
@@ -131,6 +131,11 @@ qualification or process startup cannot establish either observation.
 Neither observation is table readback. Report the raw driver state separately
 from local provenance; validation cannot overwrite a recovery condition.
 
+`status` reports `ResponseObserved` only while the supervisor holds the
+observation file locked in `/run/smartcool`. The hwmon instance, epoch,
+settings and qualification must match, without a hazard or interlock.
+Stale files after exit never count. The raw state stays `submitted_unverified`.
+
 - S3 resume and GT/GPU reset each increment the epoch. The kernel changes
   `submitted_unverified` and `stock_requested` to `invalidated` in the same
   update. Drop prepared data, observations, timers and device handles on
@@ -164,6 +169,11 @@ degrees when comparing the temperature with `overheat_temp_c`.
   for a write. If the device goes inactive during custom control and
   fallback cannot run, require explicit recovery when active.
   Read-only commands report the hazard without writing.
+  Emergency stock still runs if journal storage fails, subject to the same
+  writer lease, binding, epoch, state and power checks. Report the failure
+  and require explicit recovery. Never relax journaling for a custom table.
+  Within one poll, recheck temperature and control state without consuming
+  another pulse delta from `fan1_input`.
 - To report a spin-up, require a stopped, dedicated tach before the write
   and at least the qualified RPM threshold at the first settled sample.
   The temperature must not have risen and the curve must request nonzero

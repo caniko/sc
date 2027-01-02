@@ -12,7 +12,7 @@ use sc_core::intel_dg2::{
 use sc_hwmon::intel_dg2::{Dg2Telemetry, Dg2Transport, KernelDg2State as State};
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ struct Rig {
     deactivate_after_journal: Cell<bool>,
     next_sample: Cell<Option<Dg2Telemetry>>,
     wrong_board: Cell<bool>,
+    hwmon_inode: Cell<u64>,
     stopping: AtomicBool,
     lose_ack: Cell<bool>,
 }
@@ -101,6 +102,7 @@ impl Rig {
             deactivate_after_journal: Cell::new(false),
             next_sample: Cell::new(None),
             wrong_board: Cell::new(false),
+            hwmon_inode: Cell::new(1),
             stopping: AtomicBool::new(false),
             lose_ack: Cell::new(false),
         }
@@ -142,10 +144,12 @@ impl Rig {
     }
 
     fn write(&self, table: &str, state: State) -> Result<()> {
-        let pending: serde_json::Value =
-            serde_json::from_slice(&fs::read(self.root.path().join(PENDING))?)?;
-        assert_eq!(pending["epoch"], self.sample.borrow().reset_epoch);
-        assert_eq!(pending["table"], table);
+        let path = self.root.path().join(PENDING);
+        if table != "stock" || !path.is_dir() {
+            let pending: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            assert_eq!(pending["epoch"], self.sample.borrow().reset_epoch);
+            assert_eq!(pending["table"], table);
+        }
         self.writes.borrow_mut().push(table.to_owned());
         if self.fail_write.get() {
             bail!("uncertain mailbox write");
@@ -170,6 +174,14 @@ impl Dg2Transport for &Rig {
                 0x1020
             },
         }
+    }
+
+    fn hwmon_inode(&self) -> u64 {
+        self.hwmon_inode.get()
+    }
+
+    fn recheck(&self, _: &Dg2Telemetry) -> Result<Dg2Telemetry> {
+        self.read_telemetry()
     }
 
     fn read_telemetry(&self) -> Result<Dg2Telemetry> {
@@ -214,6 +226,44 @@ fn confirmed_submission_needs_fresh_settled_response() -> Result<()> {
         assert_eq!(s.provenance(), Provenance::ResponseObserved);
         assert_eq!(*rig.writes.borrow(), [TABLE]);
     })
+}
+
+#[test]
+fn status_requires_a_live_matching_response_lease() -> Result<()> {
+    let rig = Rig::new();
+    let status = |config: &IntelDg2Config| {
+        let (report, _) = intel_dg2::inspect(config, &rig.journal(), &&rig).unwrap();
+        report["provenance"].clone()
+    };
+    rig.sample.borrow_mut().fan_rpm = Some(0);
+    rig.supervise(|s| {
+        rig.sample.borrow_mut().fan_rpm = Some(600);
+        assert_eq!(status(&rig.config), "SubmittedUnverified");
+        rig.advance(10);
+        s.tick().unwrap();
+        assert_eq!(status(&rig.config), "ResponseObserved");
+        let mut other = rig.config.clone();
+        other.curve[0].percent += 1;
+        assert_eq!(status(&other), "SubmittedUnverified");
+        rig.hwmon_inode.set(2);
+        assert_eq!(status(&rig.config), "SubmittedUnverified");
+        rig.hwmon_inode.set(1);
+        rig.sample.borrow_mut().reset_epoch += 1;
+        assert_eq!(status(&rig.config), "SubmittedUnverified");
+        rig.sample.borrow_mut().reset_epoch -= 1;
+        fs::write(rig.root.path().join(PENDING), "uncertain").unwrap();
+        assert_eq!(status(&rig.config), "RecoveryRequired");
+        fs::remove_file(rig.root.path().join(PENDING)).unwrap();
+        assert_eq!(status(&rig.config), "ResponseObserved");
+        let response = rig.root.path().join("intel-dg2-0000_0a_00_0.response");
+        fs::set_permissions(&response, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&response).is_err() {
+            assert_eq!(status(&rig.config), "SubmittedUnverified");
+        }
+        fs::set_permissions(&response, fs::Permissions::from_mode(0o600)).unwrap();
+    })?;
+    assert_eq!(status(&rig.config), "SubmittedUnverified");
+    Ok(())
 }
 
 #[test]
@@ -609,6 +659,44 @@ fn pending_survives_uncertain_write_reset_and_runtime_directory_loss() -> Result
     stock(&&rig, &rig.writer()?)?;
     rig.supervise(|s| assert_eq!(s.provenance(), Provenance::SubmittedUnverified))?;
     assert_eq!(*rig.writes.borrow(), [TABLE, "stock", TABLE]);
+    Ok(())
+}
+
+#[test]
+fn emergency_stock_survives_either_pending_record_failure() -> Result<()> {
+    for dir in ["", "state"] {
+        let rig = Rig::new();
+        let blocked = rig.root.path().join(dir).join(PENDING);
+        rig.supervise(|s| {
+            fs::create_dir(&blocked).unwrap();
+            rig.sample.borrow_mut().package_temp_c = Some(90.0);
+            assert!(s.tick().is_err());
+            assert_eq!(s.provenance(), Provenance::RecoveryRequired);
+            assert_eq!(rig.sample.borrow().kernel_state, State::StockRequested);
+            s.shutdown().unwrap();
+        })?;
+        fs::remove_dir(blocked)?;
+        rig.sample.borrow_mut().package_temp_c = Some(50.0);
+        rig.supervise(|s| assert!(s.fault().is_some()))?;
+        assert_eq!(*rig.writes.borrow(), [TABLE, "stock"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_failure_cannot_bypass_epoch_or_power_check() -> Result<()> {
+    for reset in [true, false] {
+        let rig = Rig::new();
+        rig.supervise(|s| {
+            fs::create_dir(rig.root.path().join("state").join(PENDING)).unwrap();
+            rig.sample.borrow_mut().package_temp_c = Some(90.0);
+            rig.reset_after_journal.set(reset);
+            rig.deactivate_after_journal.set(!reset);
+            assert!(s.tick().is_err());
+            assert_eq!(s.provenance(), Provenance::RecoveryRequired);
+            assert_eq!(*rig.writes.borrow(), [TABLE]);
+        })?;
+    }
     Ok(())
 }
 

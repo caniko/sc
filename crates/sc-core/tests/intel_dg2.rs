@@ -27,7 +27,7 @@ fn board() -> BoardQualification {
         settle_seconds: 10,
         stock_fallback_verified: true,
         s3_invalidation_verified: true,
-        reset_invalidation_verified: false,
+        reset_invalidation_verified: true,
         qualified_at_utc: "2024-02-29T01:02:03.456Z".into(),
         notes: String::new(),
     }
@@ -230,7 +230,14 @@ fn preparation_requires_each_witness_and_a_supported_qualification() {
         },
         BoardQualification {
             s3_invalidation_verified: false,
-            reset_invalidation_verified: true,
+            ..board()
+        },
+        BoardQualification {
+            reset_invalidation_verified: false,
+            ..board()
+        },
+        BoardQualification {
+            vbios_or_gsc_id: "unknown".into(),
             ..board()
         },
         BoardQualification {
