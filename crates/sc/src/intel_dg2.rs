@@ -197,7 +197,16 @@ impl<'a> Journal<'a> {
             .open(self.lock.with_extension("response"))
         {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            // Read-only callers may have telemetry access but not access to
+            // the supervisor's private evidence. Keep kernel provenance then.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(false)
+            }
             Err(e) => return Err(e.into()),
         };
         let observed: Value = serde_json::from_reader(&file)?;

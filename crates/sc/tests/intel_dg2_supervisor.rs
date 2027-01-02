@@ -12,7 +12,7 @@ use sc_core::intel_dg2::{
 use sc_hwmon::intel_dg2::{Dg2Telemetry, Dg2Transport, KernelDg2State as State};
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -255,6 +255,12 @@ fn status_requires_a_live_matching_response_lease() -> Result<()> {
         assert_eq!(status(&rig.config), "RecoveryRequired");
         fs::remove_file(rig.root.path().join(PENDING)).unwrap();
         assert_eq!(status(&rig.config), "ResponseObserved");
+        let response = rig.root.path().join("intel-dg2-0000_0a_00_0.response");
+        fs::set_permissions(&response, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&response).is_err() {
+            assert_eq!(status(&rig.config), "SubmittedUnverified");
+        }
+        fs::set_permissions(&response, fs::Permissions::from_mode(0o600)).unwrap();
     })?;
     assert_eq!(status(&rig.config), "SubmittedUnverified");
     Ok(())
